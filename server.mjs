@@ -380,11 +380,13 @@ const server = http.createServer(async (req, res) => {
         'x-accel-buffering': 'no', connection: 'keep-alive'
       });
       res.write('retry: 4000\n\n');
+      const requested = url.searchParams.get('match');
+      const matchId = /^espn-\d{1,12}-\d{1,12}$/.test(requested ?? '') ? requested : null;
       const unsubscribe = real.watch((event, data) => {
         if (res.destroyed) return;
         if (res.writableLength > 512 * 1024) return res.destroy();
         res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-      });
+      }, matchId);
       res.on('close', unsubscribe);
       return;
     }

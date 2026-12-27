@@ -34,6 +34,7 @@ const widgetTrack = () => mini ? track : prefs.matchId ?? track;
 
 const day = instant => new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', ...(new Date(instant).getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) }).format(new Date(instant));
 const time = instant => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(instant));
+const checkedAt = instant => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(new Date(instant));
 const fixtureLink = match => '/?match=' + encodeURIComponent(match.id) + '&view=' + match.state;
 
 async function get(path) {
@@ -76,7 +77,7 @@ function renderBoard() {
     link.href = id ? '/?match=' + id + '&view=' + key + '#fixtures-list' : '/?view=' + key + '#fixtures-list';
     link.innerHTML = labels[key] + (board ? '<span class="count">' + board[key].length + '</span>' : '');
   }
-  $('#freshness').textContent = board ? (board.stale ? 'Saved at ' : 'Updated ') + time(board.at) : '';
+  $('#freshness').textContent = board ? (board.stale ? 'Saved at ' : 'Checked ') + checkedAt(board.at) : '';
   if (!board) {
     if (failure) {
       grid.setAttribute('aria-busy', 'false');
@@ -211,7 +212,8 @@ function applyStreamBoard(data) {
 }
 function startStream() {
   if (!('EventSource' in window) || scoreStream) return;
-  scoreStream = new EventSource('/api/cricket/stream');
+  const followed = id ?? (pin ? prefs.matchId : null);
+  scoreStream = new EventSource('/api/cricket/stream' + (followed ? '?match=' + encodeURIComponent(followed) : ''));
   scoreStream.addEventListener('scores', event => {
     streaming = true;
     applyStreamBoard(JSON.parse(event.data));
@@ -219,7 +221,7 @@ function startStream() {
   scoreStream.addEventListener('freshness', event => {
     if (!board) return;
     board.at = JSON.parse(event.data).at;
-    if (!mini) $('#freshness').textContent = (board.stale ? 'Saved at ' : 'Updated ') + time(board.at);
+    if (!mini) $('#freshness').textContent = (board.stale ? 'Saved at ' : 'Checked ') + checkedAt(board.at);
   });
   scoreStream.addEventListener('unavailable', () => {
     if (!board) { failure = true; if (!mini) renderBoard(); }

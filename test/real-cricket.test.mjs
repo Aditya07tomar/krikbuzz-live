@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeBoard, normalizeCards } from '../real-cricket.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { applyMatchScore, normalizeBoard, normalizeCards, normalizeMatchScore, realCricket } from '../real-cricket.mjs';
 
 test('the board separates states and preserves multi-innings scores and unknown start times', () => {
   const fixture = (id, status, year, score = '') => ({
@@ -64,4 +65,54 @@ test('an explicit result moves to Results while a toss stays Live', () => {
   const board = normalizeBoard({ sports: [{ leagues: [{ id: '49', name: 'Regional Cup', events }] }] });
   assert.deepEqual(board.results.map(match => match.id), ['espn-49-1']);
   assert.deepEqual(board.live.map(match => match.id), ['espn-49-2', 'espn-49-3']);
+});
+
+function matchSummary(overs, score) {
+  return { header: { competitions: [{
+    status: { type: { state: 'in' }, battingTeamId: 2, period: 2 },
+    competitors: [{ id: '3', score: '247' }, { id: '2', score, linescores: [{ period: 2, overs }] }]
+  }] }, matchcards: [] };
+}
+
+test('the slower endpoint cannot overwrite a later ball from the other feed', () => {
+  const fixture = { state: 'live', innings: 2, battingTeamId: '2',
+    teams: [{ id: '3', score: '247' }, { id: '2', score: '224/7 (51.2 ov)' }] };
+  assert.equal(applyMatchScore(fixture, normalizeMatchScore(matchSummary(51.1, '223/7 (51.1 ov)'))), fixture);
+  assert.equal(applyMatchScore(fixture, normalizeMatchScore(matchSummary(51.2, '223/7 (51.2 ov)'))), fixture);
+  const updated = applyMatchScore(fixture, normalizeMatchScore(matchSummary(51.3, '228/7 (51.3 ov)')));
+  assert.equal(updated.teams[1].score, '228/7 (51.3 ov)');
+});
+
+test('a watched fixture publishes a fresher score from the match endpoint before the next board poll', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const board = { sports: [{ leagues: [{ id: '45', name: 'Tests', events: [{
+    id: '123', date: '2026-12-27T11:00:00Z',
+    fullStatus: { type: { state: 'in' }, battingTeamId: 2, period: 2 },
+    competitors: [{ id: 3, name: 'A', score: '247' }, { id: 2, name: 'B', score: '224/7 (51.2 ov)' }]
+  }] }] }] };
+  let summaryRequests = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/summary?')) {
+      summaryRequests++;
+      return Response.json(matchSummary(51.3, '228/7 (51.3 ov)'), { headers: { 'cache-control': 'max-age=10' } });
+    }
+    return Response.json(board);
+  });
+  const cricket = realCricket(db);
+  await cricket.board();
+  let stop;
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('Expected a focused live score update')), 1000);
+      stop = cricket.watch((event, payload) => {
+        if (event === 'scores' && payload.live[0].teams[1].score === '228/7 (51.3 ov)') resolve();
+      }, 'espn-45-123');
+    });
+    assert.equal(summaryRequests, 1);
+  } finally {
+    clearTimeout(timer);
+    stop?.();
+  }
 });
