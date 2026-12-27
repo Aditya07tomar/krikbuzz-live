@@ -1,9 +1,12 @@
+import { apiFetch, eventFeed, useWebsocket, websocketURL } from './network.js';
 import { ballChip, safe } from './broadcast.js';
-const id = new URLSearchParams(location.search).get('match');
-const usable = /^espn-\d+-\d+$/.test(id ?? '') && location.pathname === '/';
+import { icon } from './icons.js';
+import { matchFromURL } from './match-links.js';
+const id = matchFromURL(new URL(location.href));
+const usable = Boolean(id) && location.pathname !== '/scores-widget';
 const $ = selector => document.querySelector(selector);
 const dialog = $('#fan-dialog');
-let user, stream, retry, state, loading = true, retrieving = false, problem = '', askAnswer = '', draft = '', question = '', ownedView = 'predictions', exhausted = false;
+let user, stream, retry, reconnects = 0, state, loading = true, retrieving = false, problem = '', draft = '', question = '', ownedView = 'predictions', exhausted = false;
 let resumeSubmit, verifyEmail = '', codeEnds = 0, resendAt = 0, refreshSession, queuedRefresh = false, clockOffset = 0;
 let seen = 0;
 try { seen = Number(localStorage.getItem('krikbuzz.last.' + id)) || 0; } catch {}
@@ -17,24 +20,26 @@ const emojis = { '🔥': 'Fire', '🏏': 'Cricket', '🤯': 'Mind blown', '👏'
 const prompts = { 'Turning point': 'What was the key turning point?', 'Win factors': 'What are the win probability factors?',
   'Bowler matchup': 'What are the bowler matchup stats?', 'Projected score': 'What is the projected score?' };
 const recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+const askHistory = [];
+let asking = false, askError = '', failedQuestion = '', rateUntil = 0, speech, recording = false, verificationDelivery = 'email';
 
 async function api(path, data) {
   const options = data === undefined ? {} : {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data)
   };
-  let response = await fetch(path, options);
+  let response = await apiFetch(path, options);
   if (response.status === 401 && (path.startsWith('/api/matches/') || path === '/api/auth/session') &&
-      await restoreSession()) response = await fetch(path, options);
+      await restoreSession()) response = await apiFetch(path, options);
   const payload = await response.json();
-  if (!response.ok) throw Object.assign(new Error(payload.error || 'Something went wrong.'), { status: response.status });
+  if (!response.ok) throw Object.assign(new Error(payload.error || 'Something went wrong.'), { status: response.status, retryAfter: Number(response.headers.get('retry-after')) || 0 });
   return payload;
 }
 async function restoreSession() {
   if (!refreshSession) {
     const renew = async () => {
-      const existing = await fetch('/api/auth/session');
+      const existing = await apiFetch('/api/auth/session');
       if (existing.ok) return true;
-      const response = await fetch('/api/auth/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      const response = await apiFetch('/api/auth/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
       return response.ok;
     };
     refreshSession = (navigator.locks ? navigator.locks.request('krikbuzz-session', renew) : renew()).catch(() => false)
@@ -147,11 +152,48 @@ function showChat() {
   if (sticky) log.scrollTop = log.scrollHeight;
 }
 function askMarkup() {
-  return '<div class="fan-inner"><div class="quick-asks">' + Object.entries(prompts).map(([label, prompt]) =>
+  return '<div class="fan-inner ask-panel"><div class="quick-asks">' + Object.entries(prompts).map(([label, prompt]) =>
     '<button class="quick-ask" data-action="ask-prompt" data-question="' + safe(prompt) + '">' + label + '</button>').join('') +
-    '</div><form class="ask-form" data-fan-form="ask"><input name="question" aria-label="Question" placeholder="Ask about this match…" maxlength="250" required value="' +
-    safe(question) + '">' + (recognition ? '<button type="button" class="button" data-action="dictate" aria-label="Dictate a question">Mic</button>' : '') +
-    '<button type="submit" class="button primary">Ask</button></form><p class="fan-answer" id="fan-answer" aria-live="polite">' + safe(askAnswer) + '</p></div>';
+    '</div><div class="ask-thread" id="fan-answer" role="log" aria-label="Match questions" aria-live="polite"></div>' +
+    '<div class="ask-footer"><form class="ask-form" data-fan-form="ask" novalidate>' +
+    '<input name="question" aria-label="Question" aria-describedby="ask-status" placeholder="Ask about this match…" maxlength="250" value="' +
+    safe(question) + '">' + (recognition ? '<button type="button" class="button quiet ask-mic" data-action="dictate" aria-label="Dictate a question" aria-pressed="false">' +
+    icon('mic') + '</button>' : '') + '<button type="submit" class="button primary">Ask</button></form>' +
+    '<div id="ask-status" class="ask-status" role="status"></div></div></div>';
+}
+function updateAsk() {
+  const thread = $('#fan-answer');
+  if (!thread) return;
+  thread.innerHTML = askHistory.map(entry => '<article class="ask-exchange"><p class="ask-question">' + safe(entry.question) +
+    '</p>' + (entry.answer ? '<div class="ask-answer">' + entry.answer.split('\n').filter(Boolean).map(line =>
+      '<p>' + safe(line.replace(/^[-•]\s*/, '')) + '</p>').join('') + '</div>' : asking ? '<p class="ask-thinking">Checking the match…</p>' : '') +
+    '</article>').join('');
+  thread.scrollTop = thread.scrollHeight;
+  const status = $('#ask-status');
+  const waiting = Math.max(0, Math.ceil((rateUntil - Date.now()) / 1000));
+  status.textContent = waiting ? 'Try again in ' + waiting + 's.' : askError;
+  if (!waiting && failedQuestion && askError) {
+    const retryButton = document.createElement('button');
+    retryButton.type = 'button';
+    retryButton.className = 'link-button';
+    retryButton.dataset.action = 'ask-retry';
+    retryButton.textContent = 'Retry';
+    status.append(' ', retryButton);
+  }
+  if (!waiting && !askError && !user) {
+    const signin = document.createElement('button');
+    signin.type = 'button';
+    signin.className = 'link-button';
+    signin.dataset.action = 'join';
+    signin.textContent = 'Sign in to ask match questions';
+    status.append(signin);
+  }
+  document.querySelectorAll('.quick-ask,.ask-form button[type="submit"]').forEach(button => { button.disabled = asking || waiting > 0; });
+  const mic = $('.ask-mic');
+  if (mic) {
+    mic.setAttribute('aria-pressed', String(recording));
+    mic.setAttribute('aria-label', recording ? 'Stop dictation' : 'Dictate a question');
+  }
 }
 function render() {
   const pane = $('#fan-panel');
@@ -176,6 +218,7 @@ function panel() {
   const output = $('.fan-mode-status');
   if (output) output.textContent = problem;
   showChat();
+  if (ownedView === 'ask') updateAsk();
   updateCountdown();
 }
 function applySnapshot(next, live = false) {
@@ -193,17 +236,79 @@ function applySnapshot(next, live = false) {
   }
 }
 async function askQuestion(value) {
+  if (asking || Date.now() < rateUntil) return;
+  question = String(value ?? '').trim();
+  const input = $('.ask-form input');
+  if (input) { input.value = question; input.removeAttribute('aria-invalid'); }
+  failedQuestion = '';
+  askError = '';
+  if (question.length < 2 || question.length > 250) {
+    askError = 'Enter a question between 2 and 250 characters.';
+    input?.setAttribute('aria-invalid','true');
+    input?.focus();
+    updateAsk();
+    return;
+  }
+  const submitted = question;
   if (!user) {
-    resumeSubmit = () => askQuestion(value);
+    resumeSubmit = () => askQuestion(submitted);
     authPanel();
     return;
   }
-  const output = $('#fan-answer');
-  if (output) output.textContent = 'Checking the match…';
-  try { askAnswer = (await match('ask', { question: value })).answer; }
-  catch (error) { askAnswer = error.message; }
-  const current = $('#fan-answer');
-  if (current) current.textContent = askAnswer;
+  const entry = { question: submitted, answer: '' };
+  askHistory.push(entry);
+  if (askHistory.length > 30) askHistory.shift();
+  asking = true;
+  updateAsk();
+  try {
+    entry.answer = (await match('ask', { question: submitted })).answer;
+    if (question === submitted) {
+      question = '';
+      if ($('.ask-form input')) $('.ask-form input').value = '';
+    }
+  } catch (error) {
+    askHistory.splice(askHistory.indexOf(entry), 1);
+    failedQuestion = submitted;
+    if (error.status === 429) rateUntil = Date.now() + (error.retryAfter || 60) * 1000;
+    if (error.status === 401) {
+      user = null;
+      account();
+      failedQuestion = '';
+      askError = 'Sign in to ask match questions.';
+      resumeSubmit = () => askQuestion(submitted);
+      authPanel();
+    } else askError = error.status ? error.message : 'The connection dropped. Try again.';
+  } finally {
+    asking = false;
+    updateAsk();
+  }
+}
+function dictate() {
+  if (!recognition) return;
+  if (speech) { speech.stop(); return; }
+  const session = new recognition();
+  speech = session;
+  session.lang = document.documentElement.lang || 'en';
+  session.onstart = () => { recording = true; askError = ''; updateAsk(); };
+  session.onresult = event => {
+    question = String(event.results[0][0].transcript).trim().slice(0, 250);
+    const input = $('.ask-form input');
+    if (input) { input.value = question; input.focus(); }
+  };
+  session.onerror = event => {
+    if (event.error !== 'aborted') askError = 'Dictation is unavailable. You can type your question.';
+    recording = false;
+    speech = null;
+    updateAsk();
+  };
+  session.onend = () => { recording = false; speech = null; updateAsk(); };
+  try { session.start(); }
+  catch {
+    speech = null;
+    recording = false;
+    askError = 'Dictation could not start.';
+    updateAsk();
+  }
 }
 function tell(error = '') {
   problem = error;
@@ -246,34 +351,66 @@ function markSeen() {
   seen = latest;
   try { localStorage.setItem('krikbuzz.last.' + id, String(seen)); } catch {}
 }
+let socketFallbackUntil = 0;
+function receive(kind, data) {
+  if (kind === 'replay' || kind === 'snapshot') {
+    const replay = kind === 'replay';
+    window.dispatchEvent(new CustomEvent('match-deliveries', { detail: { snapshot: data, replay } }));
+    applySnapshot(data, !replay);
+    markSeen();
+  } else if (kind === 'delivery') {
+    if (deliveries.has(data.seq)) { balls([data]); renderReplay(); }
+  } else if (kind === 'fan-update') {
+    refresh(!deliveries.size);
+  } else if (kind === 'chat') {
+    chat.set(data.id, data);
+    showChat();
+  } else if (kind === 'reactions' && state) {
+    state.reactions = data;
+    panel();
+  }
+}
+function reconnect(client, fallback = false) {
+  if (stream !== client) return;
+  stream = null;
+  client.close();
+  if (fallback) socketFallbackUntil = Date.now() + 60000;
+  clearTimeout(retry);
+  retry = setTimeout(connect, Math.min(30000, 1500 * 2 ** reconnects++) + Math.random() * 600);
+}
 function connect() {
   if (!usable || stream) return;
-  const latest = ordered()[0]?.seq;
-  const client = new EventSource('/api/matches/' + id + '/stream' + (latest ? '?since=' + latest : ''));
+  const latest = ordered()[0]?.seq ?? 0;
+  if (useWebsocket && Date.now() >= socketFallbackUntil) {
+    const client = new WebSocket(websocketURL('/ws?matchId=' + id + '&since=' + latest));
+    stream = client;
+    let ready = false;
+    const startup = setTimeout(() => reconnect(client, true), 12000);
+    client.addEventListener('message', event => {
+      const packet = JSON.parse(event.data);
+      if (packet.type === 'ready') {
+        ready = true;
+        clearTimeout(startup);
+        reconnects = 0;
+        if (packet.snapshot) receive('replay', packet.snapshot);
+        refresh(!deliveries.size);
+      } else if (packet.type === 'ball' && !ready) {
+        balls([packet]);
+      } else if (packet.type === 'ball.patch' || packet.type === 'ball') {
+        receive('delivery', packet);
+      } else receive(packet.type, packet.data);
+    });
+    client.addEventListener('close', () => { clearTimeout(startup); reconnect(client, !ready); });
+    client.addEventListener('error', () => { clearTimeout(startup); reconnect(client, !ready); });
+    return;
+  }
+  const client = eventFeed('/api/matches/' + id + '/stream' + (latest ? '?since=' + latest : ''));
   stream = client;
-  client.addEventListener('replay', event => { applySnapshot(JSON.parse(event.data)); markSeen(); });
-  client.addEventListener('snapshot', event => { applySnapshot(JSON.parse(event.data), true); markSeen(); });
-  client.addEventListener('delivery', event => {
-    const ball = JSON.parse(event.data);
-    if (deliveries.has(ball.seq)) { balls([ball]); renderReplay(); }
-  });
-  client.addEventListener('fan-update', () => refresh(!deliveries.size));
-  client.addEventListener('chat', event => {
-    const row = JSON.parse(event.data);
-    chat.set(row.id, row);
-    showChat();
-  });
-  client.addEventListener('reactions', event => {
-    if (!state) return;
-    state.reactions = JSON.parse(event.data);
-    panel();
-  });
-  client.onopen = () => refresh(!deliveries.size);
-  client.onerror = () => {
-    client.close(); stream = null;
-    clearTimeout(retry);
-    retry = setTimeout(connect, 3500);
-  };
+  for (const kind of ['replay','snapshot','delivery','fan-update','chat','reactions']) {
+    client.addEventListener(kind, event => receive(kind, JSON.parse(event.data)));
+  }
+  client.onopen = () => { reconnects = 0; refresh(!deliveries.size); };
+  client.onerror = () => reconnect(client);
 }
 function account() {
   $('#fan-account').textContent = user?.name ?? 'Sign in';
@@ -291,9 +428,11 @@ function updateVerificationClock() {
 function codePanel(mode = 'verify-otp') {
   const reset = mode === 'reset-password';
   dialog.innerHTML = '<div class="section-head"><h2>' + (reset ? 'Reset password' : 'Verify email') +
-    '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">×</button></div>' +
-    '<form class="dialog-body" data-fan-form="' + mode + '"><p>Enter the code sent to <strong>' + safe(verifyEmail) +
-    '</strong>.</p><div class="code-grid" aria-label="Six-digit verification code">' +
+    '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">' + icon('x') + '</button></div>' +
+    '<form class="dialog-body" data-fan-form="' + mode + '">' +
+    (verificationDelivery === 'console' ? '<p>Email delivery is disabled on this local server. Use the code printed in the server console.</p>' :
+      '<p>If eligible, a code will arrive at <strong>' + safe(verifyEmail) + '</strong>. Check spam if it hasn’t arrived.</p>') +
+    '<div class="code-grid" aria-label="Six-digit verification code">' +
     Array.from({length: 6}, (_, index) => '<input inputmode="numeric" maxlength="1" pattern="[0-9]" required aria-label="Digit ' +
       (index + 1) + '"' + (index === 0 ? ' autocomplete="one-time-code" autofocus' : '') + '>').join('') + '</div>' +
     (reset ? '<label>New password<input type="password" name="password" autocomplete="new-password" minlength="10" maxlength="160" required></label>' : '') +
@@ -305,15 +444,15 @@ function codePanel(mode = 'verify-otp') {
   updateVerificationClock();
 }
 function passwordResetPanel() {
-  dialog.innerHTML = '<div class="section-head"><h2>Reset password</h2><button class="icon-button" data-action="close-fan" aria-label="Close">×</button></div>' +
+  dialog.innerHTML = '<div class="section-head"><h2>Reset password</h2><button class="icon-button" data-action="close-fan" aria-label="Close">' + icon('x') + '</button></div>' +
     '<form class="dialog-body" data-fan-form="password-reset"><label>Email<input name="email" type="email" autocomplete="email" required></label>' +
     '<p class="field-error" id="fan-auth-error" role="status"></p><div class="dialog-buttons"><button type="button" class="link-button" data-action="login-form">Sign in</button>' +
     '<button class="button primary">Send code</button></div></form>';
 }
 function authPanel(signup = false) {
-  dialog.innerHTML = user ? '<div class="section-head"><h2>' + safe(user.name) + '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">×</button></div>' +
+  dialog.innerHTML = user ? '<div class="section-head"><h2>' + safe(user.name) + '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">' + icon('x') + '</button></div>' +
     '<div class="dialog-body">' + (usable ? '<button class="button" data-action="alerts">Wicket alerts</button> ' : '') + '<button class="button" data-action="signout">Sign out</button><p id="fan-auth-error" class="field-error"></p></div>' :
-    '<div class="section-head"><h2>' + (signup ? 'Create account' : 'Sign in') + '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">×</button></div><form class="dialog-body" data-fan-form="' + (signup ? 'signup' : 'login') + '">' +
+    '<div class="section-head"><h2>' + (signup ? 'Create account' : 'Sign in') + '</h2><button class="icon-button" data-action="close-fan" aria-label="Close">' + icon('x') + '</button></div><form class="dialog-body" data-fan-form="' + (signup ? 'signup' : 'login') + '">' +
     (signup ? '<label>Name<input name="name" autocomplete="name" maxlength="40" required></label>' : '') +
     '<label>Email<input name="email" type="email" autocomplete="email" required></label><label>Password<input type="password" name="password" minlength="' + (signup ? 10 : 8) + '" maxlength="160" autocomplete="' +
     (signup ? 'new-password' : 'current-password') + '" required></label><p class="field-error" id="fan-auth-error" role="status"></p><div class="dialog-buttons"><button type="button" class="link-button" data-action="' +
@@ -337,7 +476,7 @@ async function postChat(message) {
 $('#fan-account').addEventListener('click', () => { resumeSubmit = null; authPanel(); });
 document.addEventListener('click', async event => {
   const view = event.target.closest('[data-fan-view]')?.dataset.fanView;
-  if (view) { ownedView = view; problem = ''; render(); $('[data-fan-view="' + view + '"]')?.focus(); return; }
+  if (view) { if (view !== 'ask' && speech) speech.abort(); ownedView = view; problem = ''; render(); $('[data-fan-view="' + view + '"]')?.focus(); return; }
   const replayFilter = event.target.closest('[data-replay-filter]')?.dataset.replayFilter;
   if (replayFilter) {
     filter = replayFilter;
@@ -367,6 +506,7 @@ document.addEventListener('click', async event => {
     if (action === 'dismiss-recap') { recap = ''; renderReplay(); }
     if (action === 'join') authPanel();
     if (action === 'ask-prompt') await askQuestion(control.dataset.question);
+    if (action === 'ask-retry') await askQuestion(failedQuestion);
     if (action === 'react') {
       const emoji = control.dataset.emoji;
       const react = async () => {
@@ -405,17 +545,7 @@ document.addEventListener('click', async event => {
       exhausted = older.balls.length < 45;
       renderReplay();
     }
-    if (action === 'dictate' && recognition) {
-      const speech = new recognition();
-      speech.lang = 'en-IN';
-      speech.onresult = data => {
-        question = data.results[0][0].transcript;
-        const input = $('#fan-panel input[name="question"]');
-        if (input) { input.value = question; input.focus(); }
-      };
-      speech.onerror = () => tell('Dictation is temporarily unavailable.');
-      speech.start();
-    }
+    if (action === 'dictate') dictate();
   } catch (error) { const output = $('#fan-auth-error'); if (dialog.open && output) output.textContent = error.message; else tell(error.message); }
 });
 document.addEventListener('input', event => {
@@ -424,7 +554,10 @@ document.addEventListener('input', event => {
     if (event.target.value) event.target.nextElementSibling?.focus();
   }
   if (event.target.matches('#fan-panel input[name="message"]')) draft = event.target.value;
-  if (event.target.matches('#fan-panel input[name="question"]')) question = event.target.value;
+  if (event.target.matches('#fan-panel input[name="question"]')) {
+    question = event.target.value;
+    event.target.removeAttribute('aria-invalid');
+  }
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Backspace' && event.target.matches('.code-grid input') && !event.target.value) event.target.previousElementSibling?.focus();
@@ -454,6 +587,7 @@ document.addEventListener('submit', async event => {
         verifyEmail = args.email.trim().toLowerCase();
         codeEnds = Date.now() + result.expiresIn * 1000;
         resendAt = Date.now() + result.resendIn * 1000;
+        verificationDelivery = result.delivery;
         codePanel(type === 'password-reset' ? 'reset-password' : 'verify-otp');
         return;
       }
@@ -470,7 +604,7 @@ document.addEventListener('submit', async event => {
     const loginError = $('#fan-auth-error');
     if (loginError && dialog.open) loginError.textContent = error.message;
     else {
-      if (type === 'ask') { askAnswer = error.message; const output = $('#fan-answer'); if (output) output.textContent = askAnswer; }
+      if (type === 'ask') { askError = error.message; updateAsk(); }
       else tell(error.message);
     }
   }
@@ -478,7 +612,13 @@ document.addEventListener('submit', async event => {
 api('/api/auth/session').then(data => { user = data.user; account(); if (usable) { render(); refresh(); } }).catch(() => {});
 if (usable) {
   render(); renderReplay(); refresh(true); connect();
-  setInterval(updateCountdown, 1000);
+  setInterval(() => {
+    updateCountdown();
+    if (rateUntil) {
+      if (Date.now() >= rateUntil) rateUntil = 0;
+      updateAsk();
+    }
+  }, 1000);
   document.addEventListener('change', event => {
     if (event.target.id !== 'replay-innings') return;
     replayInnings = event.target.value;
@@ -488,5 +628,10 @@ if (usable) {
   document.addEventListener('visibilitychange', markSeen);
 }
 setInterval(updateVerificationClock, 1000);
-window.addEventListener('pagehide', () => { stream?.close(); stream = null; clearTimeout(retry); });
+window.addEventListener('pagehide', () => {
+  const previous = stream;
+  stream = null;
+  previous?.close();
+  clearTimeout(retry);
+});
 window.addEventListener('pageshow', connect);

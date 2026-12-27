@@ -15,3 +15,10 @@ native/ios/Score.entitlements
 !.env.example
 playwright-report/
 test-results/
+dist/
+.next/
+coverage/
+*.log
+.wrangler/
+.dev.vars
+.dev.vars.*

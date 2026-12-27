@@ -1,3 +1,4 @@
+import { asStore } from './database.mjs';
 import { connect } from 'node:http2';
 import { sign } from 'node:crypto';
 
@@ -36,7 +37,7 @@ async function sendActivity(devices, content, time, ended, settle) {
       const req = client.request({ ':method': 'POST', ':path': '/3/device/' + token, authorization: 'bearer ' + bearer(), 'apns-topic': APNS_BUNDLE + '.push-type.liveactivity', 'apns-push-type': 'liveactivity', 'apns-priority': '5' });
       req.on('response', headers => { status = headers[':status']; });
       req.on('error', reject);
-      req.on('end', () => { settle(token, status); resolve(); });
+      req.on('end', () => { Promise.resolve(settle(token, status)).then(resolve, reject); });
       req.on('data', () => {});
       req.setTimeout(5000, () => req.destroy(new Error('APNs timed out')));
       req.end(payload);
@@ -57,11 +58,13 @@ export async function publishActivity(db, ball) {
   });
 }
 
-export function registerRealActivity(db, token, match) {
+export async function registerRealActivity(database, token, match) {
   if (!validToken(token) || !match || !['live', 'results'].includes(match.state)) {
     throw Object.assign(new Error('Expected a Live Activity token and a real match in progress.'), { status: 400 });
   }
-  if (pushConfigured) db.prepare('INSERT OR REPLACE INTO real_activities(token,match_id,registered,last) VALUES (?,?,?,NULL)').run(token, match.id, Date.now());
+  const db = asStore(database);
+  if (pushConfigured) await db.prepare(`INSERT INTO real_activities(token,match_id,registered,last) VALUES (?,?,?,NULL)
+    ON CONFLICT(token) DO UPDATE SET match_id=excluded.match_id,registered=excluded.registered,last=NULL`).run(token, match.id, Date.now());
   return { registered: true, pushConfigured };
 }
 
@@ -76,13 +79,14 @@ function compactReal(match) {
 }
 
 let following = false;
-export async function updateRealActivities(db, real) {
+export async function updateRealActivities(database, real) {
   if (!pushConfigured || following) return;
-  db.prepare('DELETE FROM real_activities WHERE registered<?').run(Date.now() - 9 * 3600000);
-  const subscriptions = db.prepare('SELECT token,match_id,last FROM real_activities ORDER BY match_id').all();
-  if (!subscriptions.length) return;
   following = true;
+  const db = asStore(database);
   try {
+    await db.prepare('DELETE FROM real_activities WHERE registered<?').run(Date.now() - 9 * 3600000);
+    const subscriptions = await db.prepare('SELECT token,match_id,last FROM real_activities ORDER BY match_id').all();
+    if (!subscriptions.length) return;
     const ids = [...new Set(subscriptions.map(item => item.match_id))];
     for (const id of ids) {
       const data = await real.fixture(id);
@@ -92,9 +96,9 @@ export async function updateRealActivities(db, real) {
       const devices = subscriptions.filter(sub => sub.match_id === id && sub.last !== fingerprint);
       const time = Math.floor(Date.now() / 1000);
       const ended = data.match.state === 'results';
-      await sendActivity(devices, { ...info, updated: Math.floor(data.at / 1000) }, time, ended, (token, status) => {
-        if (status === 410 || status === 400 || (status === 200 && ended)) db.prepare('DELETE FROM real_activities WHERE token=?').run(token);
-        else if (status === 200) db.prepare('UPDATE real_activities SET last=? WHERE token=?').run(fingerprint, token);
+      await sendActivity(devices, { ...info, updated: Math.floor(data.at / 1000) }, time, ended, async (token, status) => {
+        if (status === 410 || status === 400 || (status === 200 && ended)) await db.prepare('DELETE FROM real_activities WHERE token=?').run(token);
+        else if (status === 200) await db.prepare('UPDATE real_activities SET last=? WHERE token=?').run(fingerprint, token);
         else console.error('APNs returned HTTP', status);
       });
     }

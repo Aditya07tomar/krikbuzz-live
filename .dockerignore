@@ -5,3 +5,10 @@ node_modules
 test
 native
 .git
+dist
+.wrangler
+test-results
+playwright-report
+coverage
+*.log
+.env.*

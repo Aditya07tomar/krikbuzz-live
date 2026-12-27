@@ -1,3 +1,4 @@
+import { asStore } from './database.mjs';
 const BOARD = 'https://site.api.espn.com/apis/personalized/v2/scoreboard/header?sport=cricket&region=in&tz=Asia%2FKolkata';
 const summaries = 'https://site.web.api.espn.com/apis/site/v2/sports/cricket/';
 const group = { in: 'live', pre: 'upcoming', post: 'results' };
@@ -242,18 +243,20 @@ async function loadJSON(url, withCache = false) {
   return { data, cacheMs: Math.max(0, (Number(maxAge ?? 0) - age) * 1000) };
 }
 
-export function realCricket(db, pushFeed, onBoard) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS cricket_cache (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
-    CREATE TABLE IF NOT EXISTS fan_balls (match TEXT, seq INTEGER, innings INTEGER, overs INTEGER, data TEXT, PRIMARY KEY(match,seq));
-    CREATE TABLE IF NOT EXISTS cricket_fixtures (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
+export function realCricket(database, pushFeed, onBoard, shared) {
+  const db = asStore(database);
+  const ready = db.exec(`
+    CREATE TABLE IF NOT EXISTS cricket_cache (id TEXT PRIMARY KEY, value TEXT, at BIGINT);
+    CREATE TABLE IF NOT EXISTS fan_balls (match TEXT, seq BIGINT, innings INTEGER, overs INTEGER, data TEXT, PRIMARY KEY(match,seq));
+    CREATE TABLE IF NOT EXISTS cricket_fixtures (id TEXT PRIMARY KEY, value TEXT, at BIGINT);
   `);
   const read = db.prepare('SELECT value,at FROM cricket_cache WHERE id=?');
-  const write = db.prepare('INSERT OR REPLACE INTO cricket_cache VALUES (?,?,?)');
+  const write = db.prepare('INSERT INTO cricket_cache VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,at=excluded.at');
   const readMatch = db.prepare('SELECT value,at FROM cricket_fixtures WHERE id=?');
-  const writeMatch = db.prepare('INSERT OR REPLACE INTO cricket_fixtures VALUES (?,?,?)');
+  const writeMatch = db.prepare('INSERT INTO cricket_fixtures VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,at=excluded.at');
   const liveBalls = db.prepare('SELECT data FROM fan_balls WHERE match=? ORDER BY seq DESC LIMIT 6');
   const inflight = new Map();
+  const cacheMemory = new Map();
   const failures = new Map();
   const watchers = new Set();
   const matches = new Map();
@@ -262,18 +265,31 @@ export function realCricket(db, pushFeed, onBoard) {
   let lastBoard;
   let lastSignature;
 
-  function cached(id, ttl, fetchValue) {
-    const row = read.get(id);
+  async function cached(id, ttl, fetchValue) {
+    await ready;
+    let row = cacheMemory.get(id);
+    if (!row || Date.now() - row.at >= ttl) {
+      const sharedRow = ttl > 0 ? await shared?.get('scores', id) : null;
+      row = sharedRow && Date.now() - sharedRow.at < ttl ? sharedRow : row ?? await read.get(id);
+      if (row) {
+        if (cacheMemory.size >= 256 && !cacheMemory.has(id)) cacheMemory.delete(cacheMemory.keys().next().value);
+        cacheMemory.set(id, row);
+      }
+    }
     const result = (stale = false) => ({ value: JSON.parse(row.value), at: row.at, stale });
     const now = Date.now();
-    if (row && now - row.at < ttl) return Promise.resolve(result());
+    if (row && now - row.at < ttl) return result();
     if (inflight.has(id)) return inflight.get(id);
     if ((failures.get(id) ?? 0) > now) {
       return row ? Promise.resolve(result(true)) : Promise.reject(new Error('Score feed is temporarily unavailable'));
     }
-    const task = Promise.resolve().then(fetchValue).then(value => {
+    const task = Promise.resolve().then(fetchValue).then(async value => {
       const at = Date.now();
-      write.run(id, JSON.stringify(value), at);
+      const saved = { value: JSON.stringify(value), at };
+      await write.run(id, saved.value, at);
+      if (cacheMemory.size >= 256 && !cacheMemory.has(id)) cacheMemory.delete(cacheMemory.keys().next().value);
+      cacheMemory.set(id, saved);
+      void shared?.set('scores', id, saved, 5);
       failures.delete(id);
       return { value, at, stale: false };
     }).catch(error => {
@@ -285,20 +301,20 @@ export function realCricket(db, pushFeed, onBoard) {
     return task;
   }
 
-  function withLiveScores(base) {
-    const overlay = match => {
-      const push = pushFeed ? pushFeed.overlay(match) : match;
+  async function withLiveScores(base) {
+    const overlay = async match => {
+      const push = pushFeed ? await pushFeed.overlay(match) : match;
       const quick = matches.get(match.id);
       const current = quick && quick.expires > Date.now() ? applyMatchScore(push, quick.score) : push;
       if (current.state !== 'live' || current.recentBalls?.length) return current;
-      const cache = liveBalls.all(current.id).reverse().map(row => JSON.parse(row.data));
+      const cache = (await liveBalls.all(current.id)).reverse().map(row => JSON.parse(row.data));
       const ball = cache.at(-1);
       if (!ball || (current.innings && current.innings !== ball.innings)) return current;
       return { ...current, recentBalls: cache.map(({ event, position }) => ({ event, position })),
         runRate: ball.rate, requiredRate: ball.target && ball.ballsLeft > 0 && ball.total != null ?
           Math.max(0, ball.target - ball.total) * 6 / ball.ballsLeft : null };
     };
-    const fixtures = [...base.live, ...base.upcoming, ...base.results].map(overlay);
+    const fixtures = await Promise.all([...base.live, ...base.upcoming, ...base.results].map(overlay));
     return { ...base, live: fixtures.filter(liveGroup).sort((a, b) => a.priority - b.priority),
       upcoming: fixtures.filter(match => match.state === 'upcoming' && !liveGroup(match)),
       results: fixtures.filter(match => match.state === 'results').sort((a, b) => a.priority - b.priority || Date.parse(b.date) - Date.parse(a.date)) };
@@ -310,14 +326,18 @@ export function realCricket(db, pushFeed, onBoard) {
     const data = await cached('board:ranked', force ? 0 : ttl, async () => {
       const board = normalizeBoard(await loadJSON(BOARD));
       const at = Date.now();
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        for (const item of [...board.live, ...board.upcoming, ...board.results]) writeMatch.run(item.id, JSON.stringify(item), at);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      await db.transaction(async () => {
+        const fixtures = [...board.live, ...board.upcoming, ...board.results];
+        if (!fixtures.length) return;
+        const values = fixtures.flatMap(item => [item.id, JSON.stringify(item), at]);
+        if (db.dialect === 'postgres') {
+          const marks = fixtures.map(() => '(?,?,?)').join(',');
+          await db.prepare('INSERT INTO cricket_fixtures VALUES ' + marks +
+            ' ON CONFLICT(id) DO UPDATE SET value=excluded.value,at=excluded.at').run(...values);
+        } else {
+          for (const item of fixtures) await writeMatch.run(item.id, JSON.stringify(item), at);
+        }
+      });
       return board;
     });
     lastBoard = { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
@@ -332,10 +352,10 @@ export function realCricket(db, pushFeed, onBoard) {
     }
     const current = data && [...data.live, ...data.upcoming, ...data.results].find(match => match.id === id);
     if (current) return { match: current, at: data.at, stale: data.stale };
-    const stored = readMatch.get(id);
+    const stored = await readMatch.get(id);
     if (!stored) return null;
     const match = JSON.parse(stored.value);
-    return { match: pushFeed ? pushFeed.overlay(match) : match, at: stored.at, stale: true };
+    return { match: pushFeed ? await pushFeed.overlay(match) : match, at: stored.at, stale: true };
   }
 
   function summaryURI(matchId) {
@@ -349,7 +369,7 @@ export function realCricket(db, pushFeed, onBoard) {
     let next = MATCH_POLL_MS;
     const live = [...(lastBoard?.live ?? []), ...(lastBoard?.upcoming ?? [])].find(match => match.id === matchId &&
       (liveGroup(match) || Date.parse(match.date) - Date.now() < 45 * 60000));
-    if (live && pushFeed?.overlay(live).scoreSource !== 'Roanuz') {
+    if (live && (await pushFeed?.overlay(live))?.scoreSource !== 'Roanuz') {
       try {
         const { data, cacheMs } = await loadJSON(summaryURI(matchId), true);
         entry.score = normalizeMatchScore(data);
@@ -358,7 +378,7 @@ export function realCricket(db, pushFeed, onBoard) {
         entry.at = Date.now();
         entry.expires = entry.at + Math.max(3000, cacheMs + 3000);
         next = Math.max(MATCH_POLL_MS, cacheMs + entry.at - started);
-        if (watchers.size && lastBoard && matches.get(matchId) === entry) emit(withLiveScores(lastBoard));
+        if (watchers.size && lastBoard && matches.get(matchId) === entry) emit(await withLiveScores(lastBoard));
       } catch (error) {
         next = Math.max(15000, error.retryMs ?? 0);
       }
@@ -402,8 +422,8 @@ export function realCricket(db, pushFeed, onBoard) {
     lastSignature = signature;
     for (const watcher of watchers) watcher(change ? 'scores' : 'freshness', change ? current : { at: current.at });
   }
-  function pushed() {
-    if (lastBoard && watchers.size) emit(withLiveScores(lastBoard));
+  async function pushed() {
+    if (lastBoard && watchers.size) emit(await withLiveScores(lastBoard));
   }
   async function poll() {
     if (polling || !watchers.size) return;
@@ -424,7 +444,7 @@ export function realCricket(db, pushFeed, onBoard) {
   function watch(send, matchId) {
     watchers.add(send);
     const unfollow = follow(matchId);
-    if (lastBoard) send('scores', withLiveScores(lastBoard));
+    if (lastBoard) void withLiveScores(lastBoard).then(payload => { if (watchers.has(send)) send('scores', payload); }).catch(() => {});
     if (!timer && !polling) poll();
     return () => {
       unfollow();
@@ -436,5 +456,5 @@ export function realCricket(db, pushFeed, onBoard) {
     };
   }
 
-  return { board, fixture, scorecard, watch, pushed };
+  return { ready, board, fixture, scorecard, watch, pushed };
 }

@@ -4,9 +4,11 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const base = 'http://127.0.0.1:34175';
+const allowedOrigin = process.env.TEST_FRONTEND_ORIGIN || base;
+const direct = allowedOrigin !== base;
 const child = spawn(process.execPath, ['server.mjs'], {
   env: { ...process.env, NODE_ENV: 'development', DB_PATH: ':memory:', PORT: '34175', ENABLE_DEMO: '0',
-    RESEND_API_KEY: '', OTP_FROM: '', COOKIE_SECURE: '0', FRONTEND_URL: '', REDIS_URL: '' },
+    RESEND_API_KEY: '', OTP_FROM: '', COOKIE_SECURE: direct ? '1' : '0', COOKIE_CROSS_SITE: direct ? '1' : '', FRONTEND_URL: direct ? allowedOrigin : '', REDIS_URL: '' },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 let output = '', errors = '';
@@ -39,8 +41,15 @@ try {
   assert.equal((await call('/api/auth/signup', input, { origin: 'https://different.example' })).status, 403);
   assert.equal((await call('/api/auth/signup', { ...input, name: '<b>Match Fan</b>' })).status, 400);
   assert.equal((await call('/api/auth/signup', { ...input, name: 'a'.repeat(110_000) })).status, 413);
-  const created = await call('/api/auth/signup', input, { origin: base });
+  if (direct) {
+    const preflight = await fetch(base + '/api/auth/signup', { method: 'OPTIONS', headers: { origin: allowedOrigin } });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), allowedOrigin);
+    assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+  }
+  const created = await call('/api/auth/signup', input, { origin: allowedOrigin, ...(direct ? { 'sec-fetch-site': 'cross-site' } : {}) });
   assert.equal(created.status, 202);
+  if (direct) assert.match(created.headers.get('set-cookie'), /SameSite=None.*Secure/);
   assert.equal((await call('/api/auth/login', input)).status, 400);
   assert.equal((await call('/api/auth/login', { email: input.email, password: input.password })).status, 401);
   assert.equal((await call('/api/matches/espn-24286-1529240/ask', { question: 'Who is the top scorer?' })).status, 401);

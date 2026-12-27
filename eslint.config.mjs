@@ -1,9 +1,9 @@
 import security from 'eslint-plugin-security';
 
 export default [
-  { ignores: ['build/**', 'node_modules/**'] },
+  { ignores: ['build/**', 'dist/**', 'node_modules/**'] },
   {
-    files: ['*.mjs', 'public/*.js'],
+    files: ['*.mjs', 'public/*.js', 'functions/**/*.js', 'scripts/*.mjs'],
     plugins: { security },
     rules: {
       'no-eval': 'error',

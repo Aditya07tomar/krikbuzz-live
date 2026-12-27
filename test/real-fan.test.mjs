@@ -22,19 +22,19 @@ test('real replay orders provider deliveries, locks on a wide and settles the ov
   let records = [delivery(1,4,14), delivery(1,3,13)];
   const crm = realFan(db, { fixture: async () => ({ match }) }, { loadPage: async () => ({ pages: 1, balls: records }) });
   await crm.availability(id);
-  assert.deepEqual(crm.recorded(id, { since: 0 }).map(b => b.seq), [13,14]);
-  assert.deepEqual(crm.state(match, { id: 1 }).target, { innings: 1, over: 2 });
-  crm.predict(match, { id: 1 }, { innings: 1, over: 2, bucket: '11+' });
-  assert.throws(() => crm.predict(match, { id: 1 }, { innings: 1, over: 2, bucket: '0-5' }), { status: 409 });
+  assert.deepEqual((await crm.recorded(id, { since: 0 })).map(b => b.seq), [13,14]);
+  assert.deepEqual((await crm.state(match, { id: 1 })).target, { innings: 1, over: 2 });
+  await crm.predict(match, { id: 1 }, { innings: 1, over: 2, bucket: '11+' });
+  await assert.rejects(() => crm.predict(match, { id: 1 }, { innings: 1, over: 2, bucket: '0-5' }), { status: 409 });
   const clock = t.mock.method(Date, 'now', () => 9900000000000);
   records = [...records, delivery(2,0,21,true)];
   await crm.availability(id);
-  assert.throws(() => crm.predict(match, { id: 2 }, { innings: 1, over: 2, bucket: '11+' }), { status: 409 });
+  await assert.rejects(() => crm.predict(match, { id: 2 }, { innings: 1, over: 2, bucket: '11+' }), { status: 409 });
   clock.mock.mockImplementation(() => 9900000010000);
   records = [...records, delivery(2,6,28)];
   await crm.availability(id);
-  assert.equal(crm.leaderboard(id)[0].points, 10);
-  assert.equal(crm.recorded(id, { since: 20 })[0].legal, false);
+  assert.equal((await crm.leaderboard(id))[0].points, 10);
+  assert.equal((await crm.recorded(id, { since: 20 }))[0].legal, false);
 });
 test('real chats are match scoped, moderated and rate limited', async t => {
   const db = new DatabaseSync(':memory:');
@@ -45,8 +45,8 @@ test('real chats are match scoped, moderated and rate limited', async t => {
   await assert.rejects(room.say(id, user, 'you idiot'), { status: 422 });
   for (let i=0; i<4; i++) await room.say(id, user, 'Come on India ' + i);
   await assert.rejects(room.say(id, user, 'One more'), { status: 429 });
-  assert.equal(room.chat(id).length, 4);
-  assert.deepEqual(room.chat('espn-777-888'), []);
+  assert.equal((await room.chat(id)).length, 4);
+  assert.deepEqual(await room.chat('espn-777-888'), []);
 });
 
 test('marked no-ball boundaries retain their bat runs, stable identities, and legal-ball positions', async () => {
@@ -90,15 +90,41 @@ test('one snapshot drives the score, replay strip and fallback batting card even
     loadPage: async (_match, page) => ({ pages: 2, balls: page === 1 ? [first, noBall] : [noBall, third] })
   });
   await crm.availability(id);
-  const snap = crm.state(match);
+  const snap = await crm.state(match);
   assert.equal(snap.latest, 3);
   assert.equal(snap.telemetry.seq, snap.scores.at(-1).seq);
   assert.equal(snap.telemetry.seq, snap.recent.at(-1).seq);
   assert.deepEqual(snap.balls.map(ball => ball.seq), [1, 2, 3]);
   assert.equal(snap.telemetry.batters[0].faced, 2);
   assert.equal(snap.telemetry.overRuns, 9);
-  const cards = crm.scorecards(match, [], []);
+  const cards = await crm.scorecards(match, [], []);
   assert.deepEqual(cards.map(card => card.heading), ['Batting', 'Bowling']);
   assert.deepEqual(cards[0].rows[0].stats.slice(0, 2), ['8', '2']);
   assert.equal(cards[0].extras, '1');
+});
+
+test('match analysis selects recorded facts and keeps common intents working when the model times out', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)');
+  const match = { id, state: 'live', innings: 1, teams: [team], battingTeamId: '1', format: 'T20',
+    venue: 'Test Ground', toss: 'India chose to bat' };
+  const first = { ...delivery(1,1,1), total: 4, battingRuns: 4, rate: 24, ballsLeft: 119, boundary: 4 };
+  let received;
+  const room = realFan(db, { fixture: async () => ({ match }) }, {
+    loadPage: async () => ({ pages: 1, balls: [first] }), modelEnabled: true,
+    selectFacts: async (_question, context, facts) => {
+      received = { context, facts };
+      throw new Error('Model timeout');
+    }
+  });
+  await room.availability(id);
+  assert.match((await room.ask(match, 'Who is the top scorer?', 'client', 1)).answer, /Batter, 4 runs/);
+  assert.match((await room.ask(match, 'What was the projected score?', 'client', 1)).answer, /480 runs/);
+  assert.match((await room.ask(match, 'What are the win factors?', 'client', 1)).answer, /10 wickets in hand/);
+  assert.deepEqual(received.context.teams, ['India']);
+  assert.equal(received.context.recent.length, 1);
+  assert.match(received.facts.score, /IND 4\/0/);
+  await assert.rejects(room.ask(match, ' ', 'client', 1), { status: 400 });
+  await assert.rejects(room.ask(match, 'a'.repeat(251), 'client', 1), { status: 400 });
 });

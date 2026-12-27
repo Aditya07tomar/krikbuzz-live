@@ -14,16 +14,21 @@
     "lint": "eslint . --max-warnings=0",
     "typecheck": "tsc --noEmit",
     "test:auth": "node test/auth-contract.mjs",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "build": "node scripts/build-pages.mjs",
+    "verify:prod": "node scripts/verify-prod.mjs"
   },
   "optionalDependencies": {
-    "redis": "5.8.2",
     "web-push": "3.6.7"
   },
   "dependencies": {
-    "zod": "^4.6.7"
+    "nodemailer": "^11.4.1",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7",
+    "@redis/client": "5.8.2"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@playwright/test": "^1.66.1",
     "eslint": "^9.39.1",
     "eslint-plugin-security": "^3.0.1",

@@ -23,7 +23,7 @@ export const actionSchemas = {
   logout: empty,
   predictions: z.strictObject({ innings: z.number().int().positive(), over: z.number().int().positive(), bucket: z.enum(['0-5','6-10','11+']) }),
   chat: z.strictObject({ text: z.string().trim().min(1).max(300) }),
-  ask: z.strictObject({ question: z.string().trim().min(1).max(250) }),
+  ask: z.strictObject({ question: z.string().trim().min(2).max(250) }),
   reactions: z.strictObject({ emoji: z.enum(['🔥','🏏','🤯','👏']) }),
   activity: z.strictObject({ matchId, token: z.string().regex(/^[\da-f]+$/i).min(16).max(512) })
 } as const;
@@ -39,9 +39,17 @@ export const productionSettings = z.object({
     return url.protocol === 'https:' && url.origin === value;
   }),
   OTP_SECRET: z.string().min(32).refine(value => new Set(value).size >= 12),
-  RESEND_API_KEY: z.string().min(10),
+  RESEND_API_KEY: z.string().min(10).optional(),
+  BREVO_API_KEY: z.string().min(10).optional(),
+  SMTP_HOST: z.string().min(1).optional(),
+  SMTP_PORT: z.string().regex(/^\d{1,5}$/).optional(),
+  SMTP_USER: z.string().min(1).optional(),
+  SMTP_PASSWORD: z.string().min(1).optional(),
   OTP_FROM: z.string().min(5).max(254),
   REDIS_URL: z.url().refine(value => /^rediss?:\/\//.test(value)),
-  DB_PATH: z.string().min(1).refine(value => value !== ':memory:'),
+  DB_PATH: z.string().min(1).refine(value => value !== ':memory:').optional(),
+  DATABASE_URL: z.url().refine(value => /^postgres(?:ql)?:\/\//.test(value)).optional(),
   ENABLE_DEMO: z.string().optional().refine(value => value !== '1')
-});
+}).refine(env => Boolean(env.DATABASE_URL || env.DB_PATH), { path: ['DATABASE_URL'], message: 'Configure durable storage.' })
+  .refine(env => Boolean(env.RESEND_API_KEY || env.BREVO_API_KEY || env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD),
+    { path: ['RESEND_API_KEY'], message: 'Configure Resend, Brevo, or SMTP.' });

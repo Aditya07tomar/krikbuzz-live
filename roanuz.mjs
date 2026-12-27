@@ -1,3 +1,4 @@
+import { asStore } from './database.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { gunzip, inflate } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -113,11 +114,12 @@ export function normalizeRoanuz(payload, now = Date.now()) {
 }
 const identity = value => String(value ?? '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]/g, '');
 
-export function roanuzFeed(db, mappings) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS roanuz_scores (id TEXT PRIMARY KEY, version INTEGER, received INTEGER, data TEXT);
+export function roanuzFeed(database, mappings) {
+  const db = asStore(database);
+  const ready = db.exec(`
+    CREATE TABLE IF NOT EXISTS roanuz_scores (id TEXT PRIMARY KEY, version BIGINT, received BIGINT, data TEXT);
     CREATE TABLE IF NOT EXISTS roanuz_balls (
-      id TEXT, ball_key TEXT, version INTEGER, received INTEGER, played INTEGER, deleted INTEGER, data TEXT,
+      id TEXT, ball_key TEXT, version BIGINT, received BIGINT, played BIGINT, deleted INTEGER, data TEXT,
       PRIMARY KEY (id,ball_key)
     );
   `);
@@ -127,28 +129,29 @@ export function roanuzFeed(db, mappings) {
       (excluded.version = roanuz_scores.version AND excluded.data != roanuz_scores.data)`);
   const putBall = db.prepare(`INSERT INTO roanuz_balls VALUES (?,?,?,?,?,?,?)
     ON CONFLICT(id,ball_key) DO UPDATE SET version=excluded.version,received=excluded.received,
-      played=CASE WHEN excluded.deleted THEN roanuz_balls.played ELSE excluded.played END,
+      played=CASE WHEN excluded.deleted=1 THEN roanuz_balls.played ELSE excluded.played END,
       deleted=excluded.deleted,data=excluded.data
     WHERE excluded.version > roanuz_balls.version OR
       (excluded.version = roanuz_balls.version AND excluded.deleted > roanuz_balls.deleted)`);
   const findScore = db.prepare('SELECT version,received,data FROM roanuz_scores WHERE id=?');
   const findBalls = db.prepare('SELECT data,received FROM roanuz_balls WHERE id=? AND deleted=0 ORDER BY played DESC,ball_key DESC LIMIT 12');
   const allowed = new Set(mappings.values());
-  function ingest(payload, now = Date.now()) {
+  async function ingest(payload, now = Date.now()) {
+    await ready;
     const event = normalizeRoanuz(payload, now);
     const id = event && mappings.get(event.matchKey);
     if (!id) return null;
-    const stored = event.ball
+    const stored = await (event.ball
       ? putBall.run(id, event.ball.key, event.version, now, event.ball.deliveredAt ?? 0, Number(Boolean(event.ball.deleted)), JSON.stringify({ ...event.ball, providerAt: event.providerAt }))
-      : putScore.run(id, event.version, now, JSON.stringify({ ...event.snapshot, providerAt: event.providerAt }));
+      : putScore.run(id, event.version, now, JSON.stringify({ ...event.snapshot, providerAt: event.providerAt })));
     return stored.changes ? id : null;
   }
-  function overlay(match, now = Date.now()) {
+  async function overlay(match, now = Date.now()) {
     if (!allowed.has(match.id)) return match;
-    const row = findScore.get(match.id);
-    const balls = findBalls.all(match.id);
+    await ready;
+    const [row, balls] = await Promise.all([findScore.get(match.id), findBalls.all(match.id)]);
     if (!row && !balls.length) return match;
-    const recentBalls = balls.map(({ data }) => JSON.parse(data));
+    const recentBalls = balls.reverse().map(({ data }) => JSON.parse(data));
     const snapshot = row ? JSON.parse(row.data) : null;
     const sourceSide = team => snapshot?.teams.find(source =>
       (identity(source.code) && identity(source.code) === identity(team.code)) ||
@@ -164,5 +167,5 @@ export function roanuzFeed(db, mappings) {
       } : {})
     };
   }
-  return { ingest, overlay };
+  return { ready, ingest, overlay };
 }

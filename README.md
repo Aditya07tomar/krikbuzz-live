@@ -55,7 +55,7 @@ node test/hubs.mjs
 
 The contract test starts a local service, connects 50 WebSocket clients, verifies every tested delivery in under one second, disconnects a client, checks replay, and exercises signup, roles, prediction scoring, chat, Ask, and the live simulator.
 
-The two-hub test runs separate API processes against one SQLite database on the same machine. It verifies that a delivery committed on one hub reaches a socket on the second. To use Redis as a wake-up signal, set `REDIS_URL` and install the optional dependencies. Clients recover from missed signals using the committed event log. In a co-located production setup, set `SIMULATOR=0` and `AI_WORKER=0` on the secondary process. The current SQLite deployment is for one host. Independent hosts need shared server-side storage such as the PostgreSQL design in [BUILD_PLAN.md](BUILD_PLAN.md).
+The two-hub test runs separate API processes against one SQLite database on the same machine. It verifies that a delivery committed on one hub reaches a socket on the second. To use Redis as a wake-up signal, set `REDIS_URL` and install the optional dependencies. Clients recover from missed signals using the committed event log. In a co-located production setup, set `SIMULATOR=0` and `AI_WORKER=0` on the secondary process. SQLite is for local development or one persistent host. The cloud deployment uses PostgreSQL for shared durable data.
 
 ## Walkthrough
 
@@ -64,3 +64,5 @@ The two-hub test runs separate API processes against one SQLite database on the 
 - **100,000 fans.** Outbound bandwidth, sockets, and reconnect surges dominate. A 500-byte delivery to 100,000 fans every 2.5 seconds already requires about 20 MB/s in ball payloads. This repository’s 50-client test measures localhost delivery. A hosted benchmark and a shared-database deployment are separate verification steps.
 
 For OTP, production environment, schema updates and the verification matrix, see [Production deployment](PRODUCTION.md).
+
+Run `npm run build` to create the Cloudflare Pages bundle in `dist/`. The [deployment guide](PRODUCTION.md) covers Neon, Upstash, email and verification.

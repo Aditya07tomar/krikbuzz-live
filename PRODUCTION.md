@@ -1,49 +1,52 @@
-# Krikbuzz Live deployment
+# Deploy Krikbuzz Live
 
-The web app, OTP and session storage, replay, and prediction settlement run on Node.js 24.8+ with a persistent SQLite database. Redis provides hub wakeups and is checked by readiness in production. Use one host for the database volume. The current persistence layer does not implement the Postgres deployment or a shared database across independent hosts.
+The frontend is a static Cloudflare Pages build. The Node.js service runs as a non-root Docker user on Render and can also run on any service that supplies `PORT`. Production uses PostgreSQL for durable matches, accounts, sessions, chat and predictions. SQLite remains available for local development. Redis caches scores for five seconds and provides short-lived OTP and rate-limit records. PostgreSQL stays authoritative when Redis is unreachable.
 
-## Environment
+```mermaid
+flowchart LR
+  Browser --> Pages[Cloudflare Pages]
+  Pages -->|Same-origin API and SSE| Render[Render Node service]
+  Browser -->|WSS| Render
+  Render --> Neon[Neon PostgreSQL]
+  Render --> Redis[Upstash Redis]
+  Render --> Mail[Resend, Brevo or SMTP]
+  Render --> Feed[Cricket providers]
+```
 
-| Setting | Purpose |
-| --- | --- |
-| `NODE_ENV=production` | Enables startup validation, Secure cookies, HSTS, and breached-password screening |
-| `FRONTEND_URL` | Canonical HTTPS browser origin, without a trailing slash |
-| `DB_PATH` | SQLite path on a writable persistent volume, such as `/data/krikbuzz.sqlite` |
-| `REDIS_URL` | Redis endpoint, preferably private or TLS-protected |
-| `OTP_SECRET` | At least 32 bytes of high-entropy input. Generate with `openssl rand -hex 32` |
-| `RESEND_API_KEY` | Resend sending key for the verified domain |
-| `OTP_FROM` | Verified From address, such as `Krikbuzz Live <verify@scores.example.com>` |
-| `TRUSTED_PROXY_IP` | Optional exact address of the directly connected reverse proxy. Configure that proxy to overwrite `X-Real-IP` |
-| `GEMINI_API_KEY` | Enables AI moderation and commentary selection. Grounded score answers use recorded match data |
-| `APNS_*`, `VAPID_*` | Optional device delivery and web-push settings. See the [native setup](README.md) |
-| `ROANUZ_API_KEY`, `ROANUZ_MATCH_MAP` | Optional licensed scoreboard push. Local fan-out measurements do not include any free provider delay |
+## Publish the GitHub repository
 
-Authentication uses database-backed opaque tokens. There is no JWT signing key. Keep the app port private behind the HTTPS reverse proxy. Pass the origin host through, disable response buffering for SSE, and support the WebSocket upgrade. Forward and bound the connection timeouts for long-lived streams.
+The project already has a local `main` branch. The following creates a public repository under the connected account. Add your GitHub app installation to Render and Cloudflare when their dashboards request access.
 
-## Before allowing traffic
+```sh
+gh auth login
+gh repo create Aditya07tomar/krikbuzz-live --public
+git remote add origin https://github.com/Aditya07tomar/krikbuzz-live.git
+git push -u origin main
+```
 
-1. Set the environment through deployment secrets. Keep production email, AI, push and Redis credentials out of the repo.
-2. Configure the sending domain in Resend. Publish the exact SPF and DKIM records Resend provides, then add DMARC for the domain. Start with reporting and confirm alignment before tightening enforcement. [Resend domain setup](https://resend.com/docs/dashboard/domains/introduction)
-3. Back up the persistent database. Apply idempotent schema updates with `node --env-file-if-exists=.env server.mjs --migrate-only`. With Compose, run `docker compose run --rm krikbuzz node server.mjs --migrate-only`.
-4. Start the app and check `/health` for process liveness and `/ready` for persistence and Redis connection readiness.
-5. Send a verification code to a real mailbox, check expiration and resend, and confirm SPF, DKIM and DMARC alignment in the received headers. Smoke-test PWA offline, Android overlay permissions and a signed iPhone build on devices.
+## Launch in dependency order
 
-## Security and verification
+Choose the Cloudflare Pages project name first. The steps below assume `krikbuzz-live`, so you can enter the expected `https://krikbuzz-live.pages.dev` on Render before deploying Pages. If Cloudflare assigns another domain, update the Render origin in step 6.
 
-| Area | Control | Files | Verification |
-| --- | --- | --- | --- |
-| OTP lifecycle | Browser-bound HMAC, constant-time verification, 5-minute expiry, single use, five-attempt lock, separate email and IP send limits | `auth.mjs` | `test/auth.test.mjs`, `test/auth-contract.mjs` |
-| Password storage and screening | Argon2id with random salt, legacy hashes migrated on login, padded hash-prefix screening on production signup and reset | `auth.mjs` | Password storage and migration paths covered by auth and legacy contracts. A live screening request was not tested with a real password |
-| Session revocation | Secure HttpOnly same-site cookies in production, 15-minute access, hashed rotating refresh tokens, family revocation on reuse | `auth.mjs`, `server.mjs` | Replay, logout and reset tested in both auth suites |
-| Request isolation | Same-origin enforcement for writes and websocket origins, explicit CORS, strict production auth and engagement schemas, body and websocket frame limits, security headers | `server.mjs`, `protocol.mts` | Critical policy headers, cross-origin rejection, input sizes and auth gating asserted in the HTTP suite |
-| Prediction integrity | Server-delivery lock, atomic write, unique per-user/over key, late pick voiding when timestamp supplied | `real-fan.mjs` | Unit tests and the 50-client contract |
-| Chat and match analyst | Verified sessions for sending or asking, plain-text chat, moderation, throttles and per-user answer quota | `real-fan.mjs`, `ai.mjs`, `public/fan.js` | Moderation, rate limit and access checks. Live Gemini verification needs a key |
-| Live data | Allowlisted source URLs, response timeouts, short TTL, failure backoff, upstream delivery IDs, one sequenced presentation snapshot | `real-cricket.mjs`, `real-fan.mjs`, `public/matches.js` | Parser and ranking tests, real India–Sri Lanka API check, WebSocket replay and two-hub contract |
+1. **Neon.** Create a PostgreSQL project and use its pooled connection string as `DATABASE_URL=postgresql://USER:PASSWORD@HOST-pooler.REGION.aws.neon.tech/DATABASE?sslmode=require`. The app uses a pool of at most six connections, a 20-second idle timeout, and validated TLS. The Free plan compute scales to zero after inactivity. [Neon scale-to-zero documentation](https://neon.com/docs/introduction/scale-to-zero)
+2. **Upstash.** Create a free Redis database and copy the TLS connection string as `REDIS_URL=rediss://default:PASSWORD@HOST.upstash.io:6379`. Monitor the monthly command and bandwidth limits if the service becomes busy. [Upstash Redis pricing](https://upstash.com/pricing/redis)
+3. **Email.** In Resend, verify a sending subdomain, publish its SPF and DKIM records, configure DMARC, and create a sending key. Set `RESEND_API_KEY` and `OTP_FROM=Krikbuzz Live <verify@mail.example.com>`. The optional fallbacks are `BREVO_API_KEY` or `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, and `SMTP_PASSWORD`. The sender must be approved by each configured transport. [Resend domain setup](https://resend.com/docs/dashboard/domains/introduction)
+4. **Render.** Link the GitHub repo through **New → Blueprint** and select [render.yaml](render.yaml). Keep `NODE_ENV=production` and enter `DATABASE_URL`, `REDIS_URL`, `RESEND_API_KEY` and `OTP_FROM`. Set `FRONTEND_URL=https://krikbuzz-live.pages.dev` and use the generated `OTP_SECRET`. Generate a separate `PROXY_SHARED_SECRET` with `openssl rand -hex 32`. Set the same value in Pages. Docker automatically runs database migrations before starting the server. Copy the Render service origin. [Render Blueprint reference](https://render.com/docs/blueprint-spec)
+5. **Cloudflare Pages.** Connect the repo, set the build command to `npm run build` and the output directory to `dist`. Set `BACKEND_URL=https://YOUR-SERVICE.onrender.com` and `PROXY_SHARED_SECRET` in the Pages Function environment. Set `VITE_BACKEND_URL=https://YOUR-SERVICE.onrender.com` as a build variable so the browser can derive WSS. Leave `VITE_API_URL` empty for the same-origin API relay. CLI deployment from the repo root is `npm run build && npx wrangler pages deploy dist --project-name krikbuzz-live`, with the same runtime bindings on the Pages project. [Cloudflare Pages redirects](https://developers.cloudflare.com/pages/configuration/redirects/)
+6. **Verify.** Set Render’s `FRONTEND_URL` to the exact Pages origin if it differs from step 4, then run `node scripts/verify-prod.mjs https://YOUR-PAGES.pages.dev https://YOUR-SERVICE.onrender.com`. Send a real OTP to a test mailbox and verify it before letting fans sign up. A browser may need a user gesture after navigation to resume sound. Test Android and iPhone on signed device builds.
 
-## Test commands
+Render’s free service sleeps after 15 minutes without inbound traffic. New requests can take about a minute to wake it. The app shows a wake-up status after three seconds. Fan data survives restarts in Neon. [Render Free service limits](https://render.com/docs/free)
+
+### Direct API mode
+
+Set the Pages build variable `VITE_API_URL=https://YOUR-SERVICE.onrender.com` and set `COOKIE_CROSS_SITE=1` on Render for cross-site cookies. Browser third-party cookie controls may prevent that mode from keeping users signed in. The Pages relay works with host-only `SameSite=Lax` cookies. With custom domains such as `app.example.com` and `api.example.com`, optional `COOKIE_DOMAIN=example.com` uses Lax cookies on the shared domain. Mutation requests must match the configured frontend origin.
+
+## Run locally
 
 ```sh
 npm ci
+NODE_ENV=development npm start
+npm run build
 npm run lint
 npm run typecheck
 npm audit --audit-level=high
@@ -52,23 +55,40 @@ npm run test:auth
 npm run test:contract
 npm run test:hubs
 npm run test:roanuz
-npx playwright install chromium
+npx playwright install chromium --only-shell
 npm run test:browser
 docker build -t krikbuzz .
 ```
 
-The strict TypeScript check covers `protocol.mts`. The JavaScript app also has lint and syntax checks. The desktop and mobile-sized Playwright scenario is registered in CI. Live transactional mail, Redis across hosts, Docker runtime and signed mobile overlays require environment or device verification.
+Development without a mail transport prints verification codes to the local server console. Configure `RESEND_API_KEY` and a verified `OTP_FROM` for inbox delivery. A provider rejection displays an inline error.
 
-### Local verification record
+For local Postgres and Redis together, choose a URL-safe `POSTGRES_PASSWORD` and run `docker compose up --build`. The standalone schema command is `node --env-file-if-exists=.env server.mjs --migrate-only`.
 
-| Command | Result |
+## Security and verification
+
+| Area | Control | Tests |
+| --- | --- | --- |
+| OTP and password storage | Browser-bound HMAC, five-minute TTL, five failed attempts, resend caps, Argon2id, production password screening | `test/auth.test.mjs`, `test/auth-contract.mjs`, `test/postgres.test.mjs` |
+| Session revocation | HttpOnly secure cookies in production, 15-minute access tokens, hashed refresh rotation and reuse revocation | `test/auth.test.mjs`, `test/auth-contract.mjs` |
+| Request isolation | Origin enforcement, allowlisted CORS, Zod validation, CSP, frame protection and body/frame limits | `protocol.mts`, `test/auth-contract.mjs`, `scripts/verify-prod.mjs` |
+| Fan features | Match-scoped moderation, prediction locks, upstream ball IDs, ordered replay and cached fact selection for Ask | `test/real-fan.test.mjs`, `test/contract.mjs`, `test/roanuz-contract.mjs` |
+| Browser geometry and controls | OTP, five widths, Ask validation, clipboard, popover bounds, sound persistence and cue deduplication | `test/browser.spec.mjs`, `test/live-controls.test.mjs` |
+
+The TypeScript check covers the typed protocol boundary. ESLint, Node syntax checks and browser tests cover the JavaScript paths. Provider feed availability, live OTP inbox delivery, and free-tier cold-start time must be tested on the deployed domains.
+
+
+## Verification record
+
+| Command | Local result |
 | --- | --- |
-| `node --test --experimental-test-coverage test/*.test.mjs` | 20 passed, 0 failed. 79.97% statements by line, 68.98% branches, 77.64% functions in the instrumented modules |
-| `node test/auth-contract.mjs` | Passed signup, email verification, origin and size validation, rotation, reuse revocation, login and logout |
-| `node test/contract.mjs` | Passed. 50 concurrent local WebSocket clients, 8 ms maximum observed fan-out, ordered replay on reconnect |
-| `node test/hubs.mjs` | Passed with SQLite recovery polling across two local server processes |
-| `node test/roanuz-contract.mjs` | Passed. Two SSE subscribers received the test delivery within 20 ms |
-| `npm audit --audit-level=high` | 0 vulnerabilities reported |
-| `eslint . --max-warnings=0`, `tsc --noEmit` | Passed |
-| `node server.mjs --migrate-only` | Passed against an in-memory database |
-| `playwright test --list` | One browser scenario discovered. Browser execution was not verified |
+| `node scripts/build-pages.mjs` | Passed. Built the Pages output and generated an explicit WSS origin for a split deployment |
+| `node --test --experimental-test-coverage test/*.test.mjs` | 26 passed, 0 failed. 83.78% line coverage, 69.90% branches, 80.12% functions in the instrumented modules |
+| `node test/auth-contract.mjs` | Passed with SQLite, over a real local PostgreSQL TCP connection, and with separate frontend-origin cookies |
+| `node test/contract.mjs` | Passed. 50 local WebSocket clients, 3 ms maximum observed fan-out and ordered reconnect replay |
+| `node test/hubs.mjs` | Passed with a local Redis connection |
+| `node test/redis-contract.mjs` | Passed expiry, atomic counters and disconnected fallback |
+| `node test/roanuz-contract.mjs` | Passed. Two local SSE clients received the test delivery within 7 ms |
+| `node --test test/postgres.test.mjs` | Passed using real local PostgreSQL over TCP |
+| `playwright test` | 2 passed at 375, 390, 768, 1280 and 1440px, including OTP, search, Ask, sound and share |
+| `eslint . --max-warnings=0`, `tsc --noEmit`, `npm audit --audit-level=high` | Passed. npm reported zero vulnerabilities |
+| `docker build -t krikbuzz .`, `node scripts/verify-prod.mjs ...` | Pending a Docker runtime and deployed cloud endpoints |

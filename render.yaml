@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: REQUIRE_POSTGRES
+        value: '1'
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: OTP_SECRET
+        generateValue: true
+      - key: RESEND_API_KEY
+        sync: false
+      - key: OTP_FROM
+        sync: false
+      - key: PROXY_SHARED_SECRET
+        sync: false

@@ -3,6 +3,29 @@ on: [push, pull_request]
 jobs:
   server:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: krikbuzz_test
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 8
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -12,15 +35,27 @@ jobs:
       - run: npm audit --audit-level=high
       - run: npm run lint
       - run: npm run typecheck
+      - run: npm run build
       - run: git ls-files '*.mjs' '*.js' -z | xargs -0 -n1 node --check
       - run: node --test test/*.test.mjs
+      - run: node --test test/postgres.test.mjs
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/krikbuzz_test?sslmode=disable
       - run: node test/auth-contract.mjs
+      - run: node test/auth-contract.mjs
+        env:
+          TEST_FRONTEND_ORIGIN: https://krikbuzz-test.pages.dev
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
       - run: docker build -t krikbuzz-ci .
       - run: node test/contract.mjs
       - run: node test/roanuz-contract.mjs
+      - run: node test/redis-contract.mjs
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
       - run: node test/hubs.mjs
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
   macos:
     runs-on: macos-latest
     steps:

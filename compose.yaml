@@ -4,19 +4,31 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
-      NODE_ENV: ${NODE_ENV:-development}
-      FRONTEND_URL: ${FRONTEND_URL:-}
+      NODE_ENV: development
+      DATABASE_URL: postgresql://krikbuzz:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/krikbuzz?sslmode=disable
+      REDIS_URL: redis://redis:6379
       OTP_SECRET: ${OTP_SECRET:-}
       OTP_FROM: ${OTP_FROM:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
-      REDIS_URL: redis://redis:6379
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-}
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: krikbuzz
+      POSTGRES_USER: krikbuzz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krikbuzz"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
     volumes:
-      - match-data:/data
+      - postgres-data:/var/lib/postgresql/data
   redis:
     image: redis:7-alpine
     healthcheck:
@@ -25,4 +37,4 @@ services:
       timeout: 3s
       retries: 5
 volumes:
-  match-data:
+  postgres-data:

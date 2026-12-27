@@ -1,7 +1,9 @@
+import { sharedCache } from './edge-cache.mjs';
+import { asStore, jsonField, postgresStore } from './database.mjs';
 import http from 'node:http';
 import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, randomInt, createHash } from 'node:crypto';
+import { randomBytes, randomInt, createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, createReadStream } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
@@ -24,12 +26,26 @@ function validateFields(input, action) {
   if (!validFields(action, input)) fail(400, 'Missing, invalid or unexpected request field.');
 }
 const secureCookies = production || process.env.COOKIE_SECURE === '1';
+const cookieDomain = process.env.COOKIE_DOMAIN;
+const sameSite = process.env.COOKIE_CROSS_SITE === '1' && !cookieDomain ? 'None' : 'Lax';
+if (cookieDomain && !/^\.?[a-z0-9.-]+$/i.test(cookieDomain)) throw new Error('COOKIE_DOMAIN is invalid.');
+if (sameSite === 'None' && !secureCookies) throw new Error('Cross-site cookies require HTTPS.');
+const proxySecret = process.env.PROXY_SHARED_SECRET;
+if (proxySecret && proxySecret.length < 32) throw new Error('PROXY_SHARED_SECRET must be at least 32 characters.');
 if (production) {
+  if (process.env.REQUIRE_POSTGRES === '1' && !process.env.DATABASE_URL) throw new Error('DATABASE_URL is required on this host.');
+  if (!process.env.DATABASE_URL && process.env.DB_PATH?.startsWith('/tmp/') && process.env.ALLOW_EPHEMERAL_SQLITE !== '1') {
+    throw new Error('Use a persistent DB_PATH or explicitly allow disposable SQLite for a preview.');
+  }
   const settings = productionSettings.safeParse(process.env);
   if (!settings.success) throw new Error('Invalid production settings: ' + settings.error.issues.map(issue => issue.path.join('.')).join(', '));
 }
+let redisPublisher, redisSubscriber;
+const cache = sharedCache(() => redisPublisher);
 const root = dirname(fileURLToPath(import.meta.url));
-const path = process.env.DB_PATH || join(root, 'data/krikbuzz.sqlite');
+if (demoEnabled && process.env.DATABASE_URL) throw new Error('The local demo uses SQLite.');
+const postgres = process.env.DATABASE_URL ? await postgresStore(process.env.DATABASE_URL) : null;
+const path = postgres ? ':memory:' : process.env.DB_PATH || join(root, 'data/krikbuzz.sqlite');
 if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
 const db = new DatabaseSync(path);
 db.exec(`
@@ -50,6 +66,11 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user INTEGER REFERENCES users, data TEXT);
   CREATE TABLE IF NOT EXISTS real_activities (token TEXT PRIMARY KEY, match_id TEXT, registered INTEGER, last TEXT);
   CREATE TABLE IF NOT EXISTS activities (token TEXT PRIMARY KEY, fixture INTEGER);
+`);
+const storage = postgres ?? asStore(db);
+if (postgres) await storage.exec(`
+  CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, "user" BIGINT, data TEXT);
+  CREATE TABLE IF NOT EXISTS real_activities (token TEXT PRIMARY KEY, match_id TEXT, registered BIGINT, last TEXT);
 `);
 const statement = sql => db.prepare(sql);
 const parse = value => value === null ? null : JSON.parse(value);
@@ -182,27 +203,31 @@ async function commentaryWorker() {
 }
 
 const roanuzKey = process.env.ROANUZ_API_KEY;
-const provider = roanuzKey ? roanuzFeed(db, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
+const provider = roanuzKey ? roanuzFeed(storage, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
 let nextBoardWarm = 0;
-const real = realCricket(db, provider, current => {
+if (provider) await provider.ready;
+const real = realCricket(storage, provider, current => {
   if (nextBoardWarm > Date.now()) return;
   nextBoardWarm = Date.now() + 7500;
   void Promise.allSettled(current.live.filter(match => match.state === 'live' && match.scoreSource !== 'Roanuz').slice(0, 3)
     .map(match => fan.availability(match.id)));
-});
-const fan = realFan(db, real, { onWicket: (match, ball) => {
-  pushWicket(db, { match, seq: ball.seq, wicket: true, commentary: ball.dismissed + ' is out.',
+}, cache);
+await real.ready;
+const fan = realFan(storage, real, { cache, onWicket: (match, ball) => {
+  pushWicket(storage, { match, seq: ball.seq, wicket: true, commentary: ball.dismissed + ' is out.',
     score: { team: ball.team, runs: ball.total ?? '–', wickets: ball.wickets ?? '–' } }).catch(console.error);
 } });
+await fan.ready;
 if (publicPushKey) setInterval(async () => {
   try {
-    const ids = statement("SELECT DISTINCT json_extract(data,'$.match') AS id FROM push_subscriptions LIMIT 20").all();
+    const ids = await storage.prepare('SELECT DISTINCT ' + jsonField(storage,'data','$.match') + ' AS id FROM push_subscriptions LIMIT 20').all();
     await Promise.allSettled(ids.filter(row => /^espn-\d+-\d+$/.test(row.id ?? '')).map(row => fan.availability(row.id)));
   } catch (error) { console.error(error); }
 }, 9500).unref();
 
-const accounts = await createAuth(db, { secret: process.env.OTP_SECRET || randomBytes(32), mail: verificationMailer(process.env), secure: secureCookies, legacyDemo, screenPassword: production ? checkPasswordBreach : undefined });
+const accounts = await createAuth(storage, { secret: process.env.OTP_SECRET || randomBytes(32), mail: verificationMailer(process.env), cache, secure: secureCookies, sameSite, cookieDomain, legacyDemo, screenPassword: production ? checkPasswordBreach : undefined });
 if (process.argv.includes('--migrate-only')) {
+  if (postgres) await postgres.close();
   db.close();
   console.log(JSON.stringify({ level: 'info', event: 'migrations_complete' }));
   process.exit(0);
@@ -237,13 +262,13 @@ function sendSession(res, user, status) {
   cookie(res, result.token);
   return json(res, result, status);
 }
-function auth(req) {
+async function auth(req) {
   if (!legacyDemo) return accounts.authenticate(req);
   const token = tokenFor(req);
   return token && statement('SELECT users.* FROM users JOIN sessions ON sessions.user=users.id WHERE digest=? AND expires>?').get(digest(token), Date.now());
 }
 if (process.env.ADMIN_EMAIL && credentials(process.env.ADMIN_PASSWORD)) {
-  statement('INSERT OR IGNORE INTO users(email,name,password,role,verified) VALUES (?,?,?,?,1)')
+  await storage.prepare('INSERT INTO users(email,name,password,role,verified) VALUES (?,?,?,?,1) ON CONFLICT(email) DO NOTHING')
     .run(process.env.ADMIN_EMAIL.trim().toLowerCase(), 'Match admin', await accounts.hashPassword(process.env.ADMIN_PASSWORD), 'admin');
 }
 
@@ -341,10 +366,18 @@ const askAttempts = new Map();
 function clientIP(req) {
   const peer = req.socket.remoteAddress ?? 'unknown';
   const forwarded = req.headers['x-real-ip'];
-  return process.env.TRUSTED_PROXY_IP === peer && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : peer;
+  const relay = req.headers['x-krikbuzz-proxy'];
+  const match = typeof relay === 'string' && proxySecret && timingSafeEqual(
+    createHash('sha256').update(relay).digest(), createHash('sha256').update(proxySecret).digest());
+  return (process.env.TRUSTED_PROXY_IP === peer || match) && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : peer;
 }
-function rateByIp(req, attempts, limit, span) {
+async function rateByIp(req, attempts, limit, span) {
   const ip = clientIP(req);
+  const count = await cache.limit(attempts === authAttempts ? 'auth-rate' : 'demo-ask-rate', ip, Math.ceil(span / 1000));
+  if (count != null) {
+    if (count > limit) fail(429, 'Too many requests. Try again shortly.');
+    return;
+  }
   const now = Date.now();
   if (attempts.size > 10000) for (const [key, entry] of attempts) if (entry.until <= now) attempts.delete(key);
   const old = attempts.get(ip);
@@ -353,7 +386,7 @@ function rateByIp(req, attempts, limit, span) {
   if (++entry.count > limit) fail(429, 'Too many requests. Try again shortly.');
 }
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
-const assets = new Set(['/inter.woff2', '/broadcast.js', '/fan.js', '/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
+const assets = new Set(['/inter.woff2', '/broadcast.js', '/icons.js', '/live-sound.js', '/match-links.js', '/share.js', '/network.js', '/deployment.js', '/fan.js', '/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
 const activeStreams = new Set();
 const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
@@ -378,7 +411,7 @@ const server = http.createServer(async (req, res) => {
       catch { fail(403, 'Origin not allowed.'); }
     }
     const expectedOrigin = frontend || (secureCookies ? 'https://' : 'http://') + req.headers.host;
-    if (isWrite && (req.headers['sec-fetch-site'] === 'cross-site' || sentFrom && sentFrom !== expectedOrigin)) fail(403, 'Origin not allowed.');
+    if (isWrite && (sentFrom ? sentFrom !== expectedOrigin : req.headers['sec-fetch-site'] === 'cross-site')) fail(403, 'Origin not allowed.');
     if (frontend && origin === frontend) {
       res.setHeader('access-control-allow-origin', frontend);
       res.setHeader('access-control-allow-credentials', 'true');
@@ -390,13 +423,14 @@ const server = http.createServer(async (req, res) => {
     }
     if (is('GET', '/health')) return json(res, { status: 'ok' });
     if (is('GET', '/ready')) {
-      statement('SELECT 1').get();
-      const ready = !process.env.REDIS_URL || Boolean(redisPublisher?.isReady);
-      return json(res, { status: ready ? 'ok' : 'unavailable' }, ready ? 200 : 503);
+      const available = await storage.prepare('SELECT 1 AS ok').get().then(() => true, () => false);
+      const redis = process.env.REDIS_URL ? Boolean(redisPublisher?.isReady) : null;
+      const ready = available && redis !== false;
+      return json(res, { status: ready ? 'ok' : 'unavailable', checks: { database: available, redis } }, ready ? 200 : 503);
     }
     if (req.method === 'POST' && route.startsWith('/api/auth/')) {
       const action = route.slice('/api/auth/'.length);
-      rateByIp(req, authAttempts, 25, 60000);
+      await rateByIp(req, authAttempts, 25, 60000);
       const input = await body(req);
       if (!legacyDemo) validateFields(input, action);
       if (action === 'signup' && legacyDemo) {
@@ -420,7 +454,7 @@ const server = http.createServer(async (req, res) => {
         const mode = action === 'password-reset' ? 'reset' : action;
         const existing = action === 'resend-otp' ? accounts.readCookie(req, challengeCookie) : null;
         const { ticket, ...result } = await accounts.requestCode(input, clientIP(req), mode, existing ?? undefined);
-        res.setHeader('set-cookie', challengeCookie + '=' + ticket + '; Path=/api/auth; HttpOnly; SameSite=Lax; Max-Age=900' + (secureCookies ? '; Secure' : ''));
+        res.setHeader('set-cookie', challengeCookie + '=' + ticket + '; Path=/api/auth; HttpOnly; SameSite=' + sameSite + '; Max-Age=900' + (secureCookies ? '; Secure' : '') + (cookieDomain ? '; Domain=' + cookieDomain : ''));
         return json(res, result, 202);
       }
       if (action === 'verify-otp' || action === 'reset-password') {
@@ -430,16 +464,16 @@ const server = http.createServer(async (req, res) => {
         return json(res, { user: result.user }, 201);
       }
       if (action === 'refresh' && !legacyDemo) {
-        const result = accounts.refresh(req);
+        const result = await accounts.refresh(req);
         accounts.cookies(res, result);
         return json(res, { user: result.user });
       }
       if (action === 'logout') {
         if (legacyDemo) {
-          if (auth(req)) statement('DELETE FROM sessions WHERE digest=?').run(digest(tokenFor(req)));
+          if (await auth(req)) statement('DELETE FROM sessions WHERE digest=?').run(digest(tokenFor(req)));
           cookie(res, '');
         } else {
-          accounts.logout(req);
+          await accounts.logout(req);
           accounts.cookies(res, null);
         }
         return json(res, { ok: true });
@@ -447,18 +481,18 @@ const server = http.createServer(async (req, res) => {
       fail(404, 'Not found.');
     }
     if (is('GET', '/api/auth/session')) {
-      const user = auth(req);
+      const user = await auth(req);
       if (!user) fail(401, 'Sign in to continue.');
       return json(res, { user: publicUser(user) });
     }
     if (is('GET', '/api/push/key')) return json(res, { key: publicPushKey });
     if (is('POST', '/api/push/subscription') || is('DELETE', '/api/push/subscription')) {
-      const user = auth(req);
+      const user = await auth(req);
       if (!user) fail(401, 'Sign in to continue.');
       const subscription = await body(req);
       if (req.method === 'DELETE') {
         if (typeof subscription.endpoint !== 'string') fail(400, 'Missing subscription endpoint.');
-        statement('DELETE FROM push_subscriptions WHERE endpoint=? AND user=?').run(subscription.endpoint, user.id);
+        await storage.prepare('DELETE FROM push_subscriptions WHERE endpoint=? AND "user"=?').run(subscription.endpoint, user.id);
       } else {
         if (!publicPushKey) fail(503, 'Server push is unavailable.');
         if (!validateSubscription(subscription)) fail(400, 'Unsupported browser push subscription.');
@@ -466,7 +500,8 @@ const server = http.createServer(async (req, res) => {
           if (typeof subscription.match !== 'string' || !/^espn-\d{1,12}-\d{1,12}$/.test(subscription.match)) fail(400, 'Select a real match.');
           if (!(await real.fixture(subscription.match))) fail(404, 'Match not found.');
         }
-        statement('INSERT OR REPLACE INTO push_subscriptions VALUES (?,?,?)').run(subscription.endpoint, user.id, JSON.stringify(subscription));
+        await storage.prepare(`INSERT INTO push_subscriptions VALUES (?,?,?) ON CONFLICT(endpoint)
+          DO UPDATE SET "user"=excluded."user",data=excluded.data WHERE push_subscriptions."user"=excluded."user"`).run(subscription.endpoint, user.id, JSON.stringify(subscription));
       }
       return json(res, { ok: true });
     }
@@ -474,8 +509,8 @@ const server = http.createServer(async (req, res) => {
       if (!provider) fail(404, 'Provider push is disabled.');
       if (!authorizedRoanuz(req.headers['rs-api-key'], roanuzKey)) fail(401, 'Invalid provider key.');
       const receivedAt = Date.now();
-      const updated = provider.ingest(await readRoanuzBody(req), receivedAt);
-      if (updated) real.pushed();
+      const updated = await provider.ingest(await readRoanuzBody(req), receivedAt);
+      if (updated) await real.pushed();
       return json(res, { status: true });
     }
     if (is('GET', '/api/cricket/stream')) {
@@ -506,7 +541,7 @@ const server = http.createServer(async (req, res) => {
       const { matchId, token } = input;
       const fixture = await real.fixture(matchId);
       if (!fixture) fail(404, 'Match data is unavailable.');
-      return json(res, registerRealActivity(db, token, fixture.match), 202);
+      return json(res, await registerRealActivity(storage, token, fixture.match), 202);
     }
     const realRoute = route.match(/^\/api\/cricket\/(featured|espn-\d{1,12}-\d{1,12})(\/scorecard)?$/);
     if (req.method === 'GET' && realRoute) {
@@ -515,10 +550,10 @@ const server = http.createServer(async (req, res) => {
       if (!realRoute[2]) return json(res, fixture);
       try {
         const detail = await real.scorecard(fixture.match);
-        const cards = fan.scorecards(detail.match, detail.lineups ?? [], detail.cards);
+        const cards = await fan.scorecards(detail.match, detail.lineups ?? [], detail.cards);
         return json(res, { ...fixture, ...detail, cards });
       } catch {
-        const cards = fan.scorecards(fixture.match, [], []);
+        const cards = await fan.scorecards(fixture.match, [], []);
         if (cards.length) return json(res, { ...fixture, cards, cardStale: true });
         fail(503, 'The scorecard is temporarily unavailable.');
       }
@@ -531,7 +566,7 @@ const server = http.createServer(async (req, res) => {
     if (routeMatch) {
       const [, matchId, action] = routeMatch;
       if (matchIdSchema.safeParse(matchId).success) {
-        const user = auth(req);
+        const user = await auth(req);
         if (req.method === 'GET' && action === 'stream') {
           const match = await real.fixture(matchId);
           if (!match) fail(404, 'Match not found.');
@@ -541,38 +576,50 @@ const server = http.createServer(async (req, res) => {
             if (res.writableLength > 512 * 1024) return res.destroy();
             res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
           };
-          const unsubscribe = fan.watch(matchId, send);
+          const duringReplay = [];
+          let replaying = true;
+          const unsubscribe = fan.watch(matchId, (event, data) => {
+            if (!replaying) send(event, data);
+            else if (duringReplay.length < 1024) duringReplay.push([event, data]);
+            else res.destroy();
+          });
           if (!unsubscribe) fail(503, 'Live delivery stream is busy. Try again shortly.');
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
           res.write('retry: 4000\n\n');
           activeStreams.add(res);
           res.once('close', () => activeStreams.delete(res));
-          send('replay', { ...fan.matchSnapshot(matchId), balls: fan.recorded(matchId, since === null ? {} : { since }) });
           const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000);
           res.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
+          const replay = await fan.replaySnapshot(matchId, since === null ? {} : { since });
+          send('replay', replay);
+          for (const [event, data] of duringReplay) {
+            if (event === 'delivery' && data.seq <= replay.latest || event === 'snapshot' && data.latest <= replay.latest) continue;
+            send(event, data);
+          }
+          replaying = false;
           return;
         }
         if (req.method === 'GET' && ['balls', 'fan', 'leaderboard', 'chat'].includes(action)) {
           const match = await fan.availability(matchId);
-          if (action === 'fan') return json(res, fan.state(match, user));
-          if (action === 'leaderboard') return json(res, { leaderboard: fan.leaderboard(matchId) });
-          if (action === 'chat') return json(res, { messages: fan.chat(matchId) });
+          if (action === 'fan') return json(res, await fan.state(match, user));
+          if (action === 'leaderboard') return json(res, { leaderboard: await fan.leaderboard(matchId) });
+          if (action === 'chat') return json(res, { messages: await fan.chat(matchId) });
           const after = url.searchParams.has('since') ? cursor(url.searchParams.get('since')) : null;
           const before = url.searchParams.has('before') ? cursor(url.searchParams.get('before')) : null;
-          const balls = fan.recorded(matchId, { since: after, before });
+          const balls = await fan.recorded(matchId, { since: after, before });
           return json(res, { balls });
         }
         if (req.method === 'POST' && ['ask', 'predictions', 'chat', 'reactions'].includes(action)) {
           if (!user) fail(401, 'Sign in to continue.');
           const input = await body(req);
           validateFields(input, action);
-          const fixture = ['chat', 'reactions'].includes(action) ? (await real.fixture(matchId))?.match : await fan.availability(matchId);
+          const fixture = ['ask', 'chat', 'reactions'].includes(action) ? (await real.fixture(matchId))?.match : await fan.availability(matchId);
           if (!fixture) fail(404, 'Match not found.');
           if (action === 'ask') return json(res, await fan.ask(fixture, input.question, clientIP(req), user.id));
           if (action === 'chat') return json(res, { message: await fan.say(matchId, user, input.text) }, 201);
-          if (action === 'reactions') return json(res, { reactions: fan.react(matchId, user, input.emoji) }, 201);
-          fan.predict(fixture, user, input);
-          return json(res, fan.state(fixture, user), 201);
+          if (action === 'reactions') return json(res, { reactions: await fan.react(matchId, user, input.emoji) }, 201);
+          await fan.predict(fixture, user, input);
+          return json(res, await fan.state(fixture, user), 201);
         }
         fail(404, 'Match action not found.');
       }
@@ -610,14 +657,14 @@ const server = http.createServer(async (req, res) => {
           return res.end(']}');
         }
         if (action === 'predictions') {
-          const user = auth(req);
+          const user = await auth(req);
           if (!user) fail(401, 'Sign in to continue.');
           return json(res, { predictions: statement('SELECT innings,over,bucket,points,void,fixture FROM predictions WHERE user=? ORDER BY innings DESC,over DESC LIMIT 30').all(user.id) });
         }
       }
       if (req.method === 'POST') {
         if (action === 'ask') {
-          rateByIp(req, askAttempts, 25, 60000);
+          await rateByIp(req, askAttempts, 25, 60000);
           const { question } = await body(req);
           if (typeof question !== 'string' || !question.trim() || question.length > 300) fail(400, 'Enter a question up to 300 characters.');
           return json(res, await ask(question));
@@ -626,7 +673,7 @@ const server = http.createServer(async (req, res) => {
           const input = await body(req);
           return json(res, registerActivity(db, input, current().state.fixture), 202);
         }
-        const user = auth(req);
+        const user = await auth(req);
         if (!user) fail(401, 'Sign in to continue.');
         if (action === 'simulate') {
           if (user.role !== 'admin') fail(403, 'Admin access required.');
@@ -671,8 +718,9 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    if (req.method === 'GET' && (route === '/' || route === '/scores-widget' || (demoEnabled && (route === '/demo' || route === '/mini')) || assets.has(route))) {
-      const file = join(root, 'public', assets.has(route) ? route.slice(1) : route === '/' || route === '/scores-widget' ? 'matches.html' : 'index.html');
+    const matchPage = route === '/' || route === '/scores-widget' || /^\/match\/espn-\d{1,12}-\d{1,12}$/.test(route);
+    if (req.method === 'GET' && (matchPage || (demoEnabled && (route === '/demo' || route === '/mini')) || assets.has(route))) {
+      const file = join(root, 'public', assets.has(route) ? route.slice(1) : matchPage ? 'matches.html' : 'index.html');
       res.writeHead(200, { 'content-type': types[extname(file)], 'cache-control': 'no-cache' });
       return createReadStream(file).pipe(res);
     }
@@ -680,13 +728,13 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     if (res.headersSent) return res.destroy();
     if (!error.status) console.error(JSON.stringify({ level: 'error', event: 'request_failed', method: req.method }));
+    if (error.retryAfter) res.setHeader('retry-after', error.retryAfter);
     return json(res, { error: error.status ? error.message : 'An unexpected error occurred.' }, error.status ?? 500);
   }
 });
 
 const sockets = new Set();
 let eventCursor = statement('SELECT COALESCE(MAX(id),0) AS id FROM match_events').get().id;
-let redisPublisher, redisSubscriber;
 function storeEvent(event) {
   statement('INSERT INTO match_events(data) VALUES (?)').run(JSON.stringify(event));
 }
@@ -704,7 +752,7 @@ function eventCommitted() {
 }
 async function attachRedis() {
   if (!process.env.REDIS_URL) return;
-  const { createClient } = await import('redis');
+  const { createClient } = await import('@redis/client');
   const publisher = createClient({ url: process.env.REDIS_URL });
   const subscriber = redisSubscriber = publisher.duplicate();
   publisher.on('error', () => console.error(JSON.stringify({ level: 'error', event: 'redis_publisher_error' })));
@@ -755,7 +803,8 @@ async function replayRealSocket(socket, id, since, waiting) {
     latest = ball.seq;
     return submit({ type: 'ball', ...ball });
   };
-  for (const ball of fan.recorded(id, { since })) {
+  const replay = await fan.replaySnapshot(id, { since });
+  for (const ball of replay.balls) {
     if (!sendBall(ball)) return;
     if (socket.writableNeedDrain) {
       const controller = new AbortController();
@@ -766,13 +815,16 @@ async function replayRealSocket(socket, id, since, waiting) {
       finally { socket.off('close', closed); }
     }
   }
+  const { balls: _replayed, ...snapshot } = replay;
+  if (!submit({ type: 'ready', seq: latest, snapshot })) return;
   for (const [kind, data] of waiting) {
     if (kind === 'delivery') { if (!sendBall(data)) return; }
-    else if (!submit({ type: kind, data })) return;
+    else if (kind !== 'snapshot' || data.latest > replay.latest) {
+      if (!submit({ type: kind, data })) return;
+    }
   }
   socket.lastBallSeq = latest;
   socket.replaying = false;
-  submit({ type: 'ready', seq: latest });
 }
 
 server.on('upgrade', async (req, socket, head) => {
@@ -860,8 +912,8 @@ setInterval(() => {
     socket.alive = false;
     send(socket, frame('', 9));
   }
-}, 20000).unref();
-if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(db, real).catch(console.error), 25000).unref();
+}, 25000).unref();
+if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(storage, real).catch(console.error), 25000).unref();
 if (process.env.AI_WORKER !== '0') setInterval(() => commentaryWorker().catch(console.error), 850).unref();
 if (demoEnabled && process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
@@ -875,10 +927,11 @@ function shutdown() {
   const timeout = setTimeout(() => { server.closeAllConnections(); process.exit(1); }, 5000).unref();
   for (const socket of sockets) socket.end(frame(Buffer.from([3, 233]), 8));
   for (const response of activeStreams) response.end();
-  server.close(() => {
+  server.close(async () => {
     clearTimeout(timeout);
-    redisPublisher?.destroy();
-    redisSubscriber?.destroy();
+    if (redisPublisher?.isOpen) redisPublisher.destroy();
+    if (redisSubscriber?.isOpen) redisSubscriber.destroy();
+    if (postgres) await postgres.close();
     db.close();
     process.exit(0);
   });

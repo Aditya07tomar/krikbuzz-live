@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createAuth, normalizeEmail } from '../auth.mjs';
+import { createAuth, normalizeEmail, verificationMailer } from '../auth.mjs';
 
 async function setup(t) {
   const db = new DatabaseSync(':memory:');
@@ -35,21 +35,21 @@ test('verification stores only a MAC and requires the requesting browser, then i
   await assert.rejects(auth.verify({ email, code }), { status: 401 });
   const session = await verify(pending);
   await assert.rejects(verify(pending), { status: 401 });
-  assert.equal(auth.authenticate(req(session)).id, session.user.id);
+  assert.equal((await auth.authenticate(req(session))).id, session.user.id);
   auth.cookies({ setHeader(name, values) {
     assert.equal(name, 'set-cookie');
     assert.equal(values.length, 2);
     for (const value of values) assert.match(value, /HttpOnly; SameSite=Lax; Secure/);
   } }, session);
-  const next = auth.refresh(req(session));
-  assert.equal(auth.authenticate(req(session)), undefined);
-  assert.equal(auth.authenticate(req(next)).id, session.user.id);
-  assert.throws(() => auth.refresh(req(session)), { status: 401 });
-  assert.equal(auth.authenticate(req(next)), undefined);
-  assert.throws(() => auth.refresh(req(next)), { status: 401 });
+  const next = await auth.refresh(req(session));
+  assert.equal(await auth.authenticate(req(session)), undefined);
+  assert.equal((await auth.authenticate(req(next))).id, session.user.id);
+  await assert.rejects(() => auth.refresh(req(session)), { status: 401 });
+  assert.equal(await auth.authenticate(req(next)), undefined);
+  await assert.rejects(() => auth.refresh(req(next)), { status: 401 });
   const login = await auth.login(input);
-  auth.logout(req(login));
-  assert.equal(auth.authenticate(req(login)), undefined);
+  await auth.logout(req(login));
+  assert.equal(await auth.authenticate(req(login)), undefined);
 });
 
 test('verification expires, locks after five incorrect attempts, and applies resend limits', async t => {
@@ -82,7 +82,25 @@ test('password reset is generic and invalidates existing login sessions', async 
   const password = 'NewCricketRail8!';
   const code = delivered.get(email);
   assert.deepEqual(await auth.verify({ email, code, password }, true, pending.ticket), { ok: true });
-  assert.equal(auth.authenticate(req(login)), undefined);
+  assert.equal(await auth.authenticate(req(login)), undefined);
   await assert.rejects(auth.login(input), { status: 401 });
   assert.equal((await auth.login({ email, password })).user.email, email);
+});
+
+
+test('configured OTP mail reports transport failure and can use the configured Brevo fallback', async t => {
+  const requests = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, options });
+    return url.includes('resend') ? new Response(null, { status: 503 }) : new Response(null, { status: 201 });
+  });
+  const transport = verificationMailer({ OTP_FROM: 'Example <verify@example.test>', RESEND_API_KEY: 'test-resend', BREVO_API_KEY: 'test-brevo' });
+  await transport('fan@example.test', '123456');
+  assert.equal(requests.length, 2);
+  const body = JSON.parse(requests[1].options.body);
+  assert.equal(body.sender.email, 'verify@example.test');
+  assert.match(body.textContent, /123456/);
+  fetch.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+  await assert.rejects(transport('fan@example.test', '123456'), /All configured verification providers failed/);
+  assert.equal(verificationMailer({ NODE_ENV: 'production' }), null);
 });

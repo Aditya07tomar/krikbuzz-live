@@ -1,10 +1,15 @@
+import { apiFetch, eventFeed } from './network.js';
+import { icon } from './icons.js';
+import { createDeliveryAlerts, createLiveSound } from './live-sound.js';
+import { matchFromURL, matchPath, scoreToShare } from './match-links.js';
+import { createShare } from './share.js';
 import { badge, ballChip, charts, crease, lineups, overCount, metrics, number, safe, telemetryStrip } from './broadcast.js';
 
 const $ = selector => document.querySelector(selector);
 const groups = ['live', 'upcoming', 'results'];
 const labels = { live: 'Live', upcoming: 'Upcoming', results: 'Results' };
 const query = new URLSearchParams(location.search);
-const id = /^espn-\d+-\d+$/.test(query.get('match') ?? '') ? query.get('match') : null;
+const id = matchFromURL(new URL(location.href));
 const mini = location.pathname === '/scores-widget';
 const track = id ?? 'featured';
 document.body.dataset.page = id ? 'match' : 'hub';
@@ -13,17 +18,26 @@ if (mini) document.body.classList.add('float-mini');
 function readPrefs() { try { return JSON.parse(localStorage.getItem('krikbuzz.realWidget')) ?? {}; } catch { return {}; } }
 const prefs = { opacity: 100, theme: 'solid', corner: 'bottom-right', light: false, ...readPrefs() };
 function save() { try { localStorage.setItem('krikbuzz.realWidget', JSON.stringify(prefs)); } catch {} }
-function theme() { document.documentElement.dataset.theme = prefs.light ? 'light' : 'dark'; $('#theme').setAttribute('aria-pressed', String(prefs.light)); }
+function theme() {
+  document.documentElement.dataset.theme = prefs.light ? 'light' : 'dark';
+  $('#theme').setAttribute('aria-pressed', String(prefs.light));
+  $('#theme').innerHTML = icon(prefs.light ? 'moon' : 'sun');
+}
 theme();
 
 let group = groups.includes(query.get('view')) ? query.get('view') : 'live';
 let competitionFilter = 'all', core = 'commentary', chosenInnings;
 let board, focusedMatch, details, telemetry, detailError;
-let failure = false, online = false, refreshing = false, widgetMatch, scoreStream, popout;
-let pin = mini || Boolean(prefs.pinned), expanded = false, settings = false, sound = false, audio, flash = '';
+let waitingForEngine = false, failure = false, online = false, refreshing = false, widgetMatch, scoreStream, popout;
+let pin = mini || Boolean(prefs.pinned), expanded = false, settings = false, flash = '';
+let widgetFeed, watchedWidget, widgetTelemetry;
+const sound = createLiveSound(updateSoundButtons);
+const ingestSound = createDeliveryAlerts((cue, key) => sound.alert(cue, key));
+const sharing = createShare($('#match-share'), () => focusedMatch &&
+  scoreToShare(deliveryScore(focusedMatch.match, telemetry), telemetry?.telemetry, location.origin), say);
 const widgetTrack = () => mini ? track : prefs.matchId ?? track;
 const fixtureGroup = item => item.state === 'upcoming' && item.toss ? 'live' : item.state;
-const fixtureLink = item => '/?match=' + encodeURIComponent(item.id) + '&view=' + fixtureGroup(item);
+const fixtureLink = item => matchPath(item.id) + '?view=' + fixtureGroup(item);
 const day = instant => new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date(instant));
 const time = instant => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(instant));
 let noticeTimeout;
@@ -35,14 +49,14 @@ function say(text) {
   noticeTimeout = setTimeout(() => { notice.textContent = ''; }, 2750);
 }
 async function get(path) {
-  const response = await fetch(path);
+  const response = await apiFetch(path);
   if (!response.ok) throw new Error('Match data is temporarily unavailable.');
   const data = await response.json();
   return { ...data, stale: data.stale || response.headers.get('x-krikbuzz-offline') === '1' };
 }
 function updateSync() {
   const node = $('#freshness');
-  if (!board) { if (failure) node.textContent = 'Feed unavailable'; return; }
+  if (!board) { node.textContent = waitingForEngine ? 'Waking live engine…' : failure ? 'Feed unavailable' : ''; return; }
   const age = Math.max(0, Math.floor((Date.now() - board.at) / 1000));
   node.dataset.stale = String(board.stale || !online);
   node.textContent = board.stale ? 'Saved · ' + time(board.at) : 'Synced · ' + (age < 60 ? age + 's ago' : Math.floor(age / 60) + 'm ago');
@@ -83,7 +97,7 @@ function deliveryScore(item, snapshot) {
 }
 function heroStatus(item) {
   const detail = item.detail?.trim() ?? '';
-  const descriptive = detail && (!item.toss || !/toss/i.test(detail));
+  const descriptive = detail && (!item.toss || !/\btoss\b/i.test(detail));
   if (item.state === 'upcoming') return item.toss || caption(item);
   if (descriptive) return detail;
   return item.toss || caption(item);
@@ -210,24 +224,46 @@ function renderDetail() {
   const detail = $('#score-detail');
   detail.hidden = false;
   if (!focusedMatch) {
-    detail.innerHTML = '<a href="/" class="breadcrumb">← All matches</a><div class="panel skeleton-card"></div>';
+    detail.innerHTML = '<a href="/" class="breadcrumb">' + icon('back') + 'All matches</a><div class="panel skeleton-card"></div>';
     return;
   }
   const { match: item, stale } = focusedMatch;
   $('#match-workspace').hidden = false;
   document.title = item.title + ' · Krikbuzz Live';
   const miniPinned = pin && widgetTrack() === id;
-  detail.innerHTML = '<div class="hero-meta"><a href="/" class="breadcrumb">← All matches</a><span>' + safe(item.league) + '</span>' +
+  const focusedAction = detail.contains(document.activeElement) && document.activeElement?.dataset.action;
+  detail.innerHTML = '<div class="hero-meta"><a href="/" class="breadcrumb">' + icon('back') + 'All matches</a><span>' + safe(item.league) + '</span>' +
     (item.format ? '<span class="format-badge">' + safe(item.format) + '</span>' : '') + (item.session ? '<span>' + safe(item.session) + '</span>' : '') +
     (item.venue ? '<span class="venue">' + safe(item.venue) + '</span>' : '') + '<div class="hero-actions">' +
-    '<button class="button" data-action="pin">' + (miniPinned ? 'Unpin Mini-Score' : 'Pin Mini-Score') + '</button>' +
-    '<button class="button quiet" data-action="sound" aria-pressed="' + sound + '">Sound ' + (sound ? 'on' : 'off') + '</button>' +
-    '<button class="button quiet" data-action="share">Share</button></div></div>' +
+    '<button class="button" data-action="pin">' + icon('pin') + (miniPinned ? 'Unpin Mini-Score' : 'Pin Mini-Score') + '</button>' +
+    soundButton(false) + '<button class="button quiet" data-action="share" aria-controls="match-share" aria-expanded="' +
+    sharing.expanded + '">' + icon('share') + 'Share</button></div></div>' +
     '<div class="panel broadcast-hero"><div class="hero-content"><div class="real-score"><div class="score-title"><h1>' +
     safe(item.title.replace(/\bv\b/, 'vs')) + '</h1>' + stateLabel(item, stale) + '</div>' + teamRows(deliveryScore(item, telemetry)) +
     '<p class="hero-status">' + safe(heroStatus(item)) + '</p>' +
     metrics(telemetry?.telemetry) + '</div>' + crease(telemetry) + '</div>' + telemetryStrip(telemetry) + '</div>';
+  if (focusedAction) detail.querySelector('[data-action="' + focusedAction + '"]')?.focus({ preventScroll: true });
+  sharing.position();
   renderCore();
+}
+function soundButton(compact = true) {
+  const label = 'Sound ' + (sound.enabled ? 'on' : 'off');
+  return '<button class="' + (compact ? 'icon-button dock-sound' : 'button quiet') +
+    '" data-action="sound" aria-label="' + label + '" title="' + label + '" aria-pressed="' + sound.enabled +
+    '">' + icon(sound.enabled ? 'volume' : 'mute') + (compact ? '' : '<span>' + label + '</span>') + '</button>';
+}
+function updateSoundButtons() {
+  for (const doc of [document, popout?.document].filter(Boolean)) {
+    for (const button of doc.querySelectorAll('[data-action="sound"]')) {
+      const proxy = doc.createElement('template');
+      proxy.innerHTML = soundButton(button.classList.contains('dock-sound'));
+      const next = proxy.content.firstElementChild;
+      for (const { name, value } of next.attributes) button.setAttribute(name, value);
+      button.innerHTML = next.innerHTML;
+    }
+    const volume = doc.querySelector('[data-pref="volume"]');
+    if (volume) volume.value = sound.volume;
+  }
 }
 function updateWidget() {
   const root = $('#score-float');
@@ -241,24 +277,30 @@ function updateWidget() {
     const data = widgetMatch ?? (widgetTrack() === track ? focusedMatch : null) ?? (board && widgetTrack() === 'featured' ?
       { match: board.live[0] ?? board.upcoming[0] ?? board.results[0], stale: board.stale } : null);
     if (!data?.match) { target.innerHTML = '<div class="float-card">Loading score…</div>'; continue; }
-    const { match: item, stale } = data;
-    const recent = (item.id === id ? telemetry?.recent : item.recentBalls)?.slice(-3) || [];
-    const format = item.teams.map(team => '<span>' + safe(team.code) + ' ' + safe(team.score.split(' (')[0] || '–') + '</span>').join('<span aria-hidden="true">·</span>');
+    const { match, stale } = data;
+    const stats = match.id === id && !mini ? telemetry : widgetTelemetry;
+    const item = deliveryScore(match, stats);
+    const recent = (stats?.recent ?? item.recentBalls)?.slice(-3) || [];
+    const format = item.teams.map(team => '<span>' + safe(team.code) + ' ' + safe(team.score?.split(' (')[0] || '–') + '</span>').join('<span aria-hidden="true">·</span>');
     if (!expanded) {
       target.innerHTML = '<div class="score-dock"><button class="float-pill" data-action="expand" aria-expanded="false">' + stateLabel(item, stale) +
         '<strong class="mono">' + format + '</strong>' + recent.map(ball => ballChip(ball, true)).join('') + (flash ? '<small>' + safe(flash) + '</small>' : '') +
-        '<span aria-hidden="true">⌃</span></button>' + (mini ? '' : '<button class="dock-close" data-action="pin" aria-label="Close mini score">×</button>') + '</div>';
+        icon('expand') + '</button>' + soundButton() +
+        (mini ? '' : '<button class="dock-close" data-action="pin" aria-label="Close mini score">' + icon('x') + '</button>') + '</div>';
     } else {
       const playerName = prefs.player?.match === item.id ? prefs.player.name : null;
       const player = playerName && details?.cards?.findLast(card => card.heading === 'Batting' && card.rows.some(row => row.name === playerName))?.rows.find(row => row.name === playerName);
-      target.innerHTML = '<section class="float-card"><div class="row">' + stateLabel(item, stale) + '<div class="row"><button class="icon-button" aria-label="Appearance" data-action="settings">⚙</button>' +
-        '<button class="icon-button" aria-label="Collapse score" data-action="expand">−</button>' + (mini ? '' : '<button class="icon-button" aria-label="Unpin score" data-action="pin">×</button>') +
+      target.innerHTML = '<section class="float-card"><div class="row">' + stateLabel(item, stale) + '<div class="row">' + soundButton() +
+        '<button class="icon-button" aria-label="Appearance" data-action="settings">' + icon('settings') + '</button>' +
+        '<button class="icon-button" aria-label="Collapse score" data-action="expand">' + icon('collapse') + '</button>' +
+        (mini ? '' : '<button class="icon-button" aria-label="Unpin score" data-action="pin">' + icon('x') + '</button>') +
         '</div></div>' + teamRows(item) + '<p class="fixture-status">' + safe(item.toss && item.state === 'upcoming' ? item.toss : caption(item)) + '</p>' +
         (playerName ? '<div class="row small">' + safe(playerName) + (player ? ' · ' + safe(player.stats[0]) + ' (' + safe(player.stats[1]) + ')' : '') +
           '<button class="link-button" data-action="clear-player">Clear</button></div>' : '') +
-        '<div class="row"><a class="link-button" href="' + fixtureLink(item) + '"' + (mini || remote ? ' target="_blank" rel="noopener"' : '') + '>Match centre ↗</a>' +
-        (!mini && !remote ? '<button class="link-button" data-action="popout">Pop out ↗</button>' : '') + '</div>' +
+        '<div class="row"><a class="link-button" href="' + fixtureLink(item) + '"' + (mini || remote ? ' target="_blank" rel="noopener"' : '') + '>Match centre ' + icon('external') + '</a>' +
+        (!mini && !remote ? '<button class="link-button" data-action="popout">Pop out ' + icon('external') + '</button>' : '') + '</div>' +
         (settings ? '<div class="float-settings"><label>Opacity<input type="range" data-pref="opacity" min="70" max="100" value="' + prefs.opacity + '"></label>' +
+          '<label>Volume<input type="range" data-pref="volume" min="0" max="100" value="' + sound.volume + '"></label>' +
           '<label>Appearance<select data-pref="theme">' + Object.entries({ solid: 'Obsidian', glass: 'Translucent', contrast: 'High contrast' }).map(([key,value]) =>
             '<option value="' + key + '"' + (prefs.theme === key ? ' selected' : '') + '>' + value + '</option>').join('') + '</select></label>' +
           '<label>Corner<select data-pref="corner">' + ['bottom-right','bottom-left','top-right','top-left'].map(key =>
@@ -279,6 +321,7 @@ function acceptBoard(data) {
   const pinned = find(widgetTrack());
   if (pinned) widgetMatch = { match: pinned, at: data.at, stale: data.stale };
   else if (widgetMatch) widgetMatch.stale = true;
+  followWidget();
   renderBoard();
   renderDetail();
   updateWidget();
@@ -295,8 +338,9 @@ async function refreshDetail() {
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
+  const warmup = setTimeout(() => { waitingForEngine = !board; updateSync(); }, 3000);
   try {
-    if (mini) focusedMatch = await get('/api/cricket/' + track);
+    if (mini) { focusedMatch = await get('/api/cricket/' + track); followWidget(); }
     else acceptBoard(await get('/api/cricket'));
     if (id && !details && !mini) await refreshDetail();
     updateWidget();
@@ -305,12 +349,17 @@ async function refresh() {
     if (board) board.stale = true;
     renderBoard();
     renderDetail();
-  } finally { refreshing = false; }
+  } finally {
+    clearTimeout(warmup);
+    waitingForEngine = false;
+    refreshing = false;
+    updateSync();
+  }
 }
 function startStream() {
   if (scoreStream || !('EventSource' in window)) return;
   const followed = id ?? (pin ? prefs.matchId : null);
-  scoreStream = new EventSource('/api/cricket/stream' + (followed ? '?match=' + encodeURIComponent(followed) : ''));
+  scoreStream = eventFeed('/api/cricket/stream' + (followed ? '?match=' + encodeURIComponent(followed) : ''));
   scoreStream.addEventListener('scores', event => { online = true; acceptBoard(JSON.parse(event.data)); });
   scoreStream.addEventListener('freshness', event => { if (board) { board.at = JSON.parse(event.data).at; updateSync(); } });
   scoreStream.addEventListener('unavailable', () => { if (!board) { failure = true; renderBoard(); } });
@@ -360,21 +409,30 @@ function applyWidgetStyle() {
 function change(event) {
   const key = event.target.dataset.pref;
   if (!key) return;
+  if (key === 'volume') { sound.setVolume(Number(event.target.value)); return; }
   prefs[key] = key === 'opacity' ? Number(event.target.value) : event.target.value;
   save();
   applyWidgetStyle();
 }
-function chime() {
-  if (!audio || audio.state !== 'running') return;
-  const oscillator = audio.createOscillator();
-  const gain = audio.createGain();
-  oscillator.frequency.setValueAtTime(550, audio.currentTime);
-  oscillator.frequency.setValueAtTime(740, audio.currentTime + 0.07);
-  gain.gain.setValueAtTime(0.045, audio.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.19);
-  oscillator.connect(gain).connect(audio.destination);
-  oscillator.start();
-  oscillator.stop(audio.currentTime + 0.2);
+function followWidget() {
+  const next = pin ? widgetMatch?.match.id ?? (widgetTrack() === 'featured' ? focusedMatch?.match.id : widgetTrack()) : null;
+  if (next === watchedWidget) return;
+  widgetFeed?.close();
+  widgetFeed = null;
+  widgetTelemetry = null;
+  watchedWidget = next;
+  if (!next || (!mini && next === id)) return;
+  const client = eventFeed('/api/matches/' + next + '/stream');
+  widgetFeed = client;
+  function receive(event, replay) {
+    const snapshot = JSON.parse(event.data);
+    if (widgetFeed !== client) return;
+    widgetTelemetry = snapshot;
+    ingestSound(next, snapshot, replay);
+    updateWidget();
+  }
+  client.addEventListener('replay', event => receive(event, true));
+  client.addEventListener('snapshot', event => receive(event, false));
 }
 async function click(event) {
   const groupLink = event.target.closest('[data-group]');
@@ -396,7 +454,7 @@ async function click(event) {
       const fromWidget = Boolean(button.closest('.float-card,.score-dock'));
       pin = !(pin && (fromWidget || widgetTrack() === id));
       if (pin) prefs.matchId = id ?? 'featured'; else delete prefs.matchId;
-      widgetMatch = null; prefs.pinned = pin; save();
+      widgetMatch = null; prefs.pinned = pin; save(); followWidget();
       if (!pin) popout?.close();
       renderDetail(); updateWidget();
       if (pin && !fromWidget) pinOnScreen();
@@ -413,19 +471,11 @@ async function click(event) {
       updateWidget(); return;
     case 'settings': settings = !settings; updateWidget(); return;
     case 'popout': return pop();
-    case 'share':
-      try {
-        if (navigator.share) await navigator.share({ title: document.title, url: location.href });
-        else { await navigator.clipboard.writeText(location.href); say('Match link copied'); }
-      } catch (error) { if (error.name !== 'AbortError') say('Share is unavailable in this browser.'); }
-      return;
+    case 'share': return sharing.open();
     case 'sound':
-      if (!sound) {
-        if (!window.AudioContext) return say('Sound is unavailable in this browser.');
-        audio ??= new AudioContext();
-        await audio.resume();
-      }
-      sound = !sound; if (sound) chime(); renderDetail();
+      try { await sound.toggle(button.ownerDocument.defaultView); }
+      catch (error) { say(error.message); }
+      return;
   }
 }
 document.addEventListener('click', event => {
@@ -443,6 +493,10 @@ $('#theme').addEventListener('click', () => { prefs.light = !prefs.light; save()
 document.addEventListener('keydown', event => {
   if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $('#search').focus(); }
   if (event.key === 'Escape') $('#search-results').hidden = true;
+  if (event.target === $('#search') && !$('#search-results').hidden && ['ArrowDown','Enter'].includes(event.key)) {
+    const choice = $('#search-results').querySelector('a,button');
+    if (choice) { event.preventDefault(); if (event.key === 'Enter') choice.click(); else choice.focus(); }
+  }
 });
 window.addEventListener('match-telemetry', event => { telemetry = event.detail; renderDetail(); updateWidget(); });
 window.addEventListener('match-ball', event => {
@@ -451,7 +505,10 @@ window.addEventListener('match-ball', event => {
     flash = (ball.dismissed || 'Batter') + ' out'; updateWidget();
     setTimeout(() => { flash = ''; updateWidget(); }, 4000);
   }
-  if (sound && (ball.wicket || ['4','6'].includes(ball.event))) chime();
+});
+window.addEventListener('match-deliveries', event => {
+  const { snapshot, replay } = event.detail;
+  ingestSound(id, snapshot, replay || (pin && widgetTrack() !== id));
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 renderBoard();
@@ -462,5 +519,11 @@ startStream();
 setInterval(() => { if (!online) refresh(); updateSync(); }, 3000);
 setInterval(refreshDetail, 12000);
 window.addEventListener('online', refresh);
-window.addEventListener('pagehide', () => { scoreStream?.close(); scoreStream = null; online = false; });
-window.addEventListener('pageshow', startStream);
+window.addEventListener('pagehide', () => {
+  scoreStream?.close();
+  widgetFeed?.close();
+  scoreStream = null;
+  watchedWidget = null;
+  online = false;
+});
+window.addEventListener('pageshow', () => { startStream(); followWidget(); });
