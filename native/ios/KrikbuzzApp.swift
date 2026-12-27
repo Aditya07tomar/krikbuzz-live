@@ -10,19 +10,9 @@ struct FollowView: View {
     @State private var details = ""
     @State private var working = false
     @State private var updates: Task<Void, Never>?
+    @State private var pendingLink: URL?
+    @Environment(\.scenePhase) private var phase
 
-    struct Snapshot: Decodable {
-        struct Score: Decodable {
-            let fixture: Int
-            let team: String
-            let runs: Int
-            let wickets: Int
-            let overs: String
-            let needed: Int?
-            let ballsLeft: Int
-        }
-        let score: Score
-    }
     struct RealScore: Decodable {
         struct Match: Decodable {
             struct Team: Decodable { let id: String; let code: String; let score: String }
@@ -65,6 +55,18 @@ struct FollowView: View {
         .padding(.top, 34)
         .background(Color(red: 0.07, green: 0.09, blue: 0.07).ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .onOpenURL { link in
+            guard link.scheme == "krikbuzz-score", link.host == "pin",
+                  let raw = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value,
+                  let target = URL(string: raw), target.scheme == "https", target.host != nil, target.user == nil,
+                  let id = URLComponents(url: target, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "match" })?.value,
+                  id.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil else { return }
+            pendingLink = target
+            if phase == .active { Task { await openPending() } }
+        }
+        .onChange(of: phase) { _, next in
+            if next == .active { Task { await openPending() } }
+        }
         .task {
             if let previous = Activity<MatchActivity>.activities.first(where: { $0.activityState == .active || $0.activityState == .stale }) {
                 activity = previous
@@ -73,7 +75,21 @@ struct FollowView: View {
         }
     }
 
+    @MainActor private func openPending() async {
+        guard let target = pendingLink, !working else { return }
+        pendingLink = nil
+        if let previous = activity {
+            if previous.attributes.matchURL == target { return }
+            updates?.cancel()
+            await previous.end(nil, dismissalPolicy: .immediate)
+            activity = nil
+        }
+        server = target.absoluteString
+        await follow()
+    }
+
     @MainActor private func follow() async {
+        guard !working else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { details = "Enable Live Activities in Settings to follow the score."; return }
         guard let base = URL(string: server.trimmingCharacters(in: .whitespacesAndNewlines)), base.scheme == "https", base.host != nil else { details = "Enter an HTTPS match-server URL."; return }
         working = true
@@ -81,39 +97,27 @@ struct FollowView: View {
         do {
             var origin = URLComponents(url: base, resolvingAgainstBaseURL: false)!
             let selected = origin.queryItems?.first(where: { $0.name == "match" })?.value ?? "featured"
-            let isDemo = origin.path == "/demo" || selected == "demo"
             origin.path = ""
             origin.query = nil
             origin.fragment = nil
             let endpoint = origin.url!
-            let attributes: MatchActivity
-            let state: MatchActivity.ContentState
-            if isDemo {
-                let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/matches/demo/snapshot"))
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-                let score = try JSONDecoder().decode(Snapshot.self, from: data).score
-                state = MatchActivity.ContentState(team: score.team, runs: score.runs, wickets: score.wickets, overs: score.overs,
-                    needed: score.needed, ballsLeft: score.ballsLeft, updated: Int(Date().timeIntervalSince1970), result: nil)
-                attributes = MatchActivity(fixture: score.fixture, matchURL: endpoint.appendingPathComponent("demo"))
-            } else {
-                let target = selected.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) == nil ? "featured" : selected
-                let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/cricket/" + target))
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-                let real = try JSONDecoder().decode(RealScore.self, from: data)
-                let match = real.match
-                guard !real.stale, match.state == "live",
-                      let team = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty }) ??
-                      match.teams.first(where: { !$0.score.isEmpty }) ?? match.teams.first else {
-                    details = "Choose a match that is live."
-                    return
-                }
-                let short = team.score.components(separatedBy: " (").first ?? team.score
-                let note = match.teams.map { $0.code + ($0.score.isEmpty ? "" : " " + ($0.score.components(separatedBy: " (").first ?? $0.score)) }.joined(separator: " · ")
-                state = MatchActivity.ContentState(team: team.code, runs: 0, wickets: 0, overs: "", needed: nil,
-                    ballsLeft: 0, updated: real.at / 1000, result: nil, displayScore: short.isEmpty ? "–" : short, matchNote: note)
-                origin.queryItems = [URLQueryItem(name: "match", value: match.id)]
-                attributes = MatchActivity(fixture: 0, matchURL: origin.url!, realMatchId: match.id)
+            let target = selected.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) == nil ? "featured" : selected
+            let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/cricket/" + target))
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            let real = try JSONDecoder().decode(RealScore.self, from: data)
+            let match = real.match
+            guard !real.stale, match.state == "live",
+                  let team = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty }) ??
+                  match.teams.first(where: { !$0.score.isEmpty }) ?? match.teams.first else {
+                details = "Choose a match that is live."
+                return
             }
+            let short = team.score.components(separatedBy: " (").first ?? team.score
+            let note = match.teams.map { $0.code + ($0.score.isEmpty ? "" : " " + ($0.score.components(separatedBy: " (").first ?? $0.score)) }.joined(separator: " · ")
+            let state = MatchActivity.ContentState(team: team.code, runs: 0, wickets: 0, overs: "", needed: nil,
+                ballsLeft: 0, updated: real.at / 1000, result: nil, displayScore: short.isEmpty ? "–" : short, matchNote: note)
+            origin.queryItems = [URLQueryItem(name: "match", value: match.id)]
+            let attributes = MatchActivity(fixture: 0, matchURL: origin.url!, realMatchId: match.id)
             let current = try Activity.request(attributes: attributes,
                 content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(90)), pushType: .token)
             activity = current
@@ -155,13 +159,12 @@ struct FollowView: View {
             origin.path = ""
             origin.query = nil
             let attributes = activity.attributes
-            let path = attributes.realMatchId == nil ? "api/matches/demo/activity" : "api/cricket/activity"
+            guard let id = attributes.realMatchId else { return }
+            let path = "api/cricket/activity"
             var req = URLRequest(url: origin.url!.appendingPathComponent(path))
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            var payload: [String: Any] = ["token": token.map { String(format: "%02x", $0) }.joined()]
-            if let match = attributes.realMatchId { payload["matchId"] = match }
-            else { payload["fixture"] = attributes.fixture }
+            let payload = ["token": token.map { String(format: "%02x", $0) }.joined(), "matchId": id]
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await URLSession.shared.data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 202 else { throw URLError(.badServerResponse) }

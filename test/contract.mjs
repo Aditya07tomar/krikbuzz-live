@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const child = spawn(process.execPath, ['server.mjs'], {
-  env: { ...process.env, DB_PATH: ':memory:', PORT: '34171', SEED_DEMO: '0', ADMIN_EMAIL: 'admin@example.test', ADMIN_PASSWORD: 'test-admin-password', GEMINI_API_KEY: '' },
+  env: { ...process.env, ENABLE_DEMO: '1', DB_PATH: ':memory:', PORT: '34171', SEED_DEMO: '0', ADMIN_EMAIL: 'admin@example.test', ADMIN_PASSWORD: 'test-admin-password', GEMINI_API_KEY: '' },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 const base = 'http://127.0.0.1:34171';

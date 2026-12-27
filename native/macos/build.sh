@@ -15,6 +15,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>LSUIElement</key><true/>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>live.krikbuzz.score.pin</string>
+    <key>CFBundleURLSchemes</key><array><string>krikbuzz-score</string></array>
+  </dict></array>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"

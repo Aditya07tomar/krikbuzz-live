@@ -16,6 +16,8 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     private EditText server;
     private boolean requested;
+    private boolean fromWebsite;
+    private String pendingPin;
 
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
@@ -44,6 +46,37 @@ public final class MainActivity extends Activity {
         stop.setOnClickListener(v -> stopService(new Intent(this, ScoreService.class)));
         layout.addView(stop);
         setContentView(layout);
+        if (bundle != null) {
+            requested = bundle.getBoolean("requested");
+            fromWebsite = bundle.getBoolean("fromWebsite");
+        } else {
+            handleLink(getIntent());
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLink(intent);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("requested", requested);
+        state.putBoolean("fromWebsite", fromWebsite);
+    }
+
+    private void handleLink(Intent intent) {
+        Uri link = intent.getData();
+        if (link == null || !"krikbuzz-score".equals(link.getScheme()) || !"pin".equals(link.getHost())) return;
+        String value = link.getQueryParameter("url");
+        if (value == null || value.length() > 2048) return;
+        Uri target = Uri.parse(value);
+        String match = target.isHierarchical() ? target.getQueryParameter("match") : null;
+        if (!"https".equals(target.getScheme()) || target.getHost() == null || target.getUserInfo() != null ||
+            match == null || !match.matches("espn-[0-9]+-[0-9]+")) return;
+        fromWebsite = true;
+        pendingPin = value;
     }
 
     private void requestPin() {
@@ -70,6 +103,7 @@ public final class MainActivity extends Activity {
             return;
         }
         startForegroundService(new Intent(this, ScoreService.class));
+        if (fromWebsite) finish();
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
@@ -79,6 +113,12 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (pendingPin != null) {
+            server.setText(pendingPin);
+            pendingPin = null;
+            server.post(this::requestPin);
+            return;
+        }
         if (requested && Settings.canDrawOverlays(this)) {
             requested = false;
             startPinned();

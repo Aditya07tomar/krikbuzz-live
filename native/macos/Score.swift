@@ -110,6 +110,22 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
         redraw()
         pin()
     }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let link = urls.first, link.scheme == "krikbuzz-score", link.host == "pin",
+              let raw = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value,
+              let target = URL(string: raw), target.user == nil, target.host != nil,
+              target.scheme == "https" || (target.scheme == "http" && ["127.0.0.1", "localhost"].contains(target.host)),
+              let selection = URLComponents(url: target, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "match" })?.value,
+              selection.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil
+        else { return }
+        preferences.set(target.absoluteString, forKey: "server")
+        seq = 0
+        real = nil
+        score = nil
+        stop()
+        pin()
+    }
+
     @objc func changeAppearance(_ sender: Any?) {
         preferences.set(opacity.doubleValue, forKey: "opacity")
         let colors = [(0.09, 0.13, 0.09), (0.21, 0.28, 0.23), (0.0, 0.0, 0.0)]
@@ -206,9 +222,7 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
     func followMatch() async throws {
         var components = URLComponents(url: configuredURL, resolvingAgainstBaseURL: false)!
         let id = components.queryItems?.first(where: { $0.name == "match" })?.value
-        if id == "demo" || components.path == "/demo" {
-            tracking = "demo"
-        } else if let id, id.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil {
+        if let id, id.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil {
             tracking = id
         } else {
             tracking = "featured"

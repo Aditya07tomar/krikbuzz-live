@@ -1,5 +1,5 @@
-const name = 'krikbuzz-v2';
-const shell = ['/', '/demo', '/matches.js', '/matches.css', '/app.js', '/style.css', '/icon.svg', '/manifest.json'];
+const name = 'krikbuzz-v3';
+const shell = ['/', '/matches.js', '/fan.js', '/matches.css', '/style.css', '/icon.svg', '/manifest.json'];
 self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(shell)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('krikbuzz-') && key !== name).map(key => caches.delete(key)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', event => {
@@ -11,7 +11,7 @@ self.addEventListener('fetch', event => {
     if (response.ok) await (await caches.open(name)).put(event.request, response.clone());
     return response;
   }).catch(async () => {
-    const cached = await caches.match(event.request) ?? (event.request.mode === 'navigate' ? await caches.match(url.pathname === '/demo' ? '/demo' : '/') : null);
+    const cached = await caches.match(event.request) ?? (event.request.mode === 'navigate' ? await caches.match('/') : null);
     if (!cached) return Response.error();
     if (!score) return cached;
     const headers = new Headers(cached.headers);
@@ -21,9 +21,10 @@ self.addEventListener('fetch', event => {
 });
 self.addEventListener('push', event => {
   const data = event.data?.json();
-  if (data?.title) event.waitUntil(self.registration.showNotification(data.title, { body: data.body, icon: '/icon.svg', tag: data.tag }));
+  if (data?.title) event.waitUntil(self.registration.showNotification(data.title, { body: data.body, icon: '/icon.svg', tag: data.tag, data: { match: data.match } }));
 });
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow('/'));
+  const match = event.notification.data?.match;
+  event.waitUntil(self.clients.openWindow(match ? '/?match=' + encodeURIComponent(match) : '/'));
 });

@@ -19,9 +19,11 @@ export async function pushWicket(db, ball) {
   if (!webPush || !ball.wicket) return;
   const payload = JSON.stringify({
     title: 'Wicket · ' + ball.score.team + ' ' + ball.score.runs + '/' + ball.score.wickets,
-    body: ball.commentary, tag: 'wicket-' + ball.seq
+    body: ball.commentary, tag: 'wicket-' + (ball.match ?? 'demo') + '-' + ball.seq,
+    match: ball.match
   });
-  const subscriptions = db.prepare('SELECT endpoint,data FROM push_subscriptions').all();
+  const subscriptions = db.prepare('SELECT endpoint,data FROM push_subscriptions').all()
+    .filter(row => (JSON.parse(row.data).match ?? 'demo') === (ball.match ?? 'demo'));
   for (let offset = 0; offset < subscriptions.length; offset += 20) {
     await Promise.all(subscriptions.slice(offset, offset + 20).map(async subscription => {
       try { await webPush.sendNotification(JSON.parse(subscription.data), payload, { TTL: 60, timeout: 4500 }); }

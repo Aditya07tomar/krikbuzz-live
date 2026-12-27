@@ -68,8 +68,7 @@ public final class ScoreService extends Service {
         configuredUrl = nextUrl;
         Uri parsed = Uri.parse(nextUrl);
         String tracking = parsed.getQueryParameter("match");
-        if ("demo".equals(tracking) || "/demo".equals(parsed.getPath())) matchId = "demo";
-        else matchId = tracking != null && tracking.matches("espn-[0-9]+-[0-9]+") ? tracking : "featured";
+        matchId = tracking != null && tracking.matches("espn-[0-9]+-[0-9]+") ? tracking : "featured";
         url = parsed.buildUpon().path("").clearQuery().fragment(null).build().toString();
         NotificationManager notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel("score", "Floating score", NotificationManager.IMPORTANCE_LOW));

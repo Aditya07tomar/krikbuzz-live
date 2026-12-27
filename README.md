@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-Follow real cricket scores, upcoming fixtures, and recent results. The separate India–Australia T10 demo includes ball-by-ball replay, predictions, chat, and grounded Ask.
+Follow real cricket scores, upcoming fixtures, and recent results, with replay, predictions, fan chat, and grounded Ask on covered fixtures.
 
 ## Local match
 
@@ -10,7 +10,7 @@ Node.js 24 is sufficient for the core service. Start it with:
 node --env-file-if-exists=.env server.mjs
 ~~~
 
-Open the [live match board](http://127.0.0.1:3000). The [demo match](http://127.0.0.1:3000/demo) delivers a ball every 2.5 seconds and cycles through fixtures. The SQLite file lives at `data/krikbuzz.sqlite`. Set `DB_PATH` to use a separate file. Docker Compose is another local option with `docker compose up --build`.
+Open the [live match board](http://127.0.0.1:3000). The SQLite file lives at `data/krikbuzz.sqlite`. Set `DB_PATH` to use a separate file. Docker Compose is another local option with `docker compose up --build`.
 
 Copy [.env.example](.env.example) to `.env` to configure credentials. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` before starting to seed an admin account. Signups are always fans. Set `GEMINI_API_KEY` for Gemini commentary selection, moderation, question intent, and innings highlights. The app can run locally with deterministic commentary, a word filter, and common scorecard questions when no key is configured.
 
@@ -18,9 +18,9 @@ For background wicket alerts in supported browsers, run `npm install`, generate 
 
 ## Real match coverage
 
-The match board and batting and bowling scorecards use public ESPN score data. The backend targets a shared check every three seconds during live play and broadcasts changes over Server-Sent Events. The public feed needs no API key in the local setup. Every viewer shares that upstream check. While a live match page is open, the server also follows ESPN's match-specific endpoint, shares that request across viewers, and respects its cache headers. It uses the fresher score when available. Updates depend on when ESPN publishes them. The board prioritizes major international tournaments and national-team fixtures ahead of domestic matches, and shows the last successful response when ESPN is unavailable. Upcoming fixtures and results cover the provider’s current scoreboard window. Real match pages offer scorecards and pinning. The simulator still supports the evaluation WebSocket and ball-by-ball contract, predictions, live chat, and Ask at `/demo`.
+The match board and batting and bowling scorecards use public ESPN score data. The backend targets a shared check every three seconds during live play and broadcasts changes over Server-Sent Events. The public feed needs no API key in the local setup. Every viewer shares that upstream check. While a live match page is open, the server also follows ESPN's match-specific endpoint, shares that request across viewers, and respects its cache headers. It uses the fresher score when available. Updates depend on when ESPN publishes them. The board prioritizes major international tournaments and national-team fixtures ahead of domestic matches, and shows the last successful response when ESPN is unavailable. Upcoming fixtures and results cover the provider’s current scoreboard window. Real match pages offer scorecards, pinning, replay, predictions, chat, Ask, and innings highlights. Recorded deliveries and completed-over totals come from ESPN’s match play-by-play feed. Fixtures with no recorded deliveries display an empty replay. Reconnects can request delivery replay over WebSocket with `/ws?matchId=<fixture>&since=<seq>`; the web client also uses server-sent events for live chat and delivery updates. Prediction windows close on the first recorded ball and use provider delivery timestamps where available. The internal simulator is off by default and can be enabled for contract testing with `ENABLE_DEMO=1`.
 
-Companions follow a real featured match by default. Copy a match page URL with `?match=espn-…` to follow that specific fixture. Use the server's `/demo` URL to follow the simulator. On iPhone, a Live Activity requires a match in progress and APNs configuration.
+Companions follow a real featured match by default. Copy a match page URL with `?match=espn-…` to follow that specific fixture. On iPhone, a Live Activity requires a match in progress and APNs configuration. Add `APNS_KEY` (the .p8 contents), `APNS_KEY_ID`, `APNS_TEAM`, and `APNS_BUNDLE` to server secrets. Sign the containing app and widget extension with the same Apple developer team. The app must be installed and Live Activities enabled. Android needs its app installed and the user’s first-time Display over other apps permission; it needs no service key.
 
 ### Licensed Roanuz push feed
 
@@ -42,7 +42,7 @@ Use [Roanuz Match Push](https://www.cricketapi.com/v5/pages/match-webhook) and [
 | iPhone | From [native/ios](native/ios), run `xcodegen generate` with Xcode and XcodeGen installed. Set signing and enable Push Notifications for the app target. Install on a device, enter the HTTPS match URL, then tap **Follow live score**. Configure APNs credentials on the server with a topic matching the signed app bundle ID. Use the sandbox endpoint for development profiles and production for distribution. The Lock Screen and Dynamic Island use Apple’s update cadence, prioritizing wickets and over ends. |
 | Windows | On a Windows .NET 8 SDK machine run `dotnet run --project native/windows -- https://your-match-host`. The window is topmost, with expandable details, drag handle, theme and opacity controls. |
 
-The Mac, Android, and Windows clients refresh real scores independently of the browser. For the simulator they use its snapshot and WebSocket. In the website, **Pin score** toggles the in-page card. Its expanded view offers **Pop out** in browsers with Document Picture-in-Picture, with a regular compact browser-window fallback.
+The Mac, Android, and Windows clients refresh real scores independently of the browser. On a live match page, **Pin score** opens the floating score immediately and requests an always-on-top window in supporting desktop browsers. On an HTTPS site on Android or iPhone the same action opens the installed companion for that fixture via its deep link. The web card is shown immediately.
 
 ## Verification
 

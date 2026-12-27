@@ -21,6 +21,10 @@ targets:
       properties:
         CFBundleDisplayName: Krikbuzz Score
         NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        CFBundleURLTypes:
+          - CFBundleURLName: live.krikbuzz.score.pin
+            CFBundleURLSchemes: [krikbuzz-score]
         UILaunchScreen: {}
     entitlements:
       path: Score.entitlements

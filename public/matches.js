@@ -18,6 +18,7 @@ let openPrefs = false;
 let pin;
 let popout;
 let refreshing = false;
+let wicketFlash = "";
 let scoreStream;
 let streaming = false;
 
@@ -106,7 +107,7 @@ function scorecard(data) {
   return data.map(card => '<section class="panel"><div class="section-head"><h3>' + esc(card.team) + ' · ' + esc(card.heading) +
     '</h3><span class="small">Innings ' + esc(card.innings) + '</span></div>' +
     (card.rows.length ? '<div class="scroll-table"><table><thead><tr><th scope="col">Player</th>' + card.labels.map(label => '<th scope="col">' + esc(label) + '</th>').join('') +
-      '</tr></thead><tbody>' + card.rows.map(row => '<tr><td>' + esc(row.name) + (row.dismissal ? ' <small>' + esc(row.dismissal) + '</small>' : '') + '</td>' +
+      '</tr></thead><tbody>' + card.rows.map(row => '<tr><td><button class="link-button" data-action="pin-player" data-player="' + esc(row.name) + '">' + esc(row.name) + '</button>' + (row.dismissal ? ' <small>' + esc(row.dismissal) + '</small>' : '') + '</td>' +
       row.stats.map(stat => '<td class="mono">' + esc(stat || '–') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>' : '<p class="empty">No figures yet.</p>') +
     (card.total ? '<div class="section-head small">' + esc(card.runs) + ' ' + esc(card.total) + (card.extras ? ' · Extras ' + esc(card.extras) : '') + '</div>' : '') + '</section>').join('');
 }
@@ -136,8 +137,11 @@ function renderDetail() {
     '</p><h1>' + esc(match.title.replace(/\bv\b/, 'vs')) + '</h1></div>' + stateLabel(match, stale) +
     '</div><div class="panel"><div class="real-score">' + teamRows(match) + '<p class="fixture-status">' + esc(caption(match)) + '</p>' + (match.venue ? '<p class="small">' + esc(match.venue) + '</p>' : '') +
     (match.scoreSource ? '<p class="small">Scores from ' + esc(match.scoreSource) + '</p>' : '') +
-    '</div>' + deliveries(match) + '</div>' +
-    '<div class="detail-toolbar"><h2>Scorecard</h2><button type="button" class="button" data-action="pin">' + (pin && widgetTrack() === id ? 'Unpin score' : 'Pin score') + '</button></div><div class="innings-grid">' +
+    '</div>' + deliveries(match) + '</div><div class="detail-toolbar"><button type="button" class="button" data-action="pin">' +
+    (pin && widgetTrack() === id ? 'Unpin score' : 'Pin score ↗') + '</button></div>';
+  const scorecards = $('#player-scorecard');
+  scorecards.hidden = false;
+  scorecards.innerHTML = '<div class="detail-toolbar"><h2>Scorecard</h2></div><div class="innings-grid">' +
     (cards ? scorecard(cards.cards) : (cardProblem ? '<p class="panel empty">Scorecard temporarily unavailable.</p>' : '<p class="panel empty">Loading scorecard…</p>')) +
     '</div>' + (cards?.cardStale ? '<p class="source">Saved scorecard · ' + time(cards.cardAt) + '</p>' : '');
 }
@@ -158,10 +162,14 @@ function updateWidget() {
     const { match, stale } = data;
     if (!expanded) {
       const scores = match.teams.map(t => esc(t.code) + (t.score ? ' ' + esc(t.score.split(' (')[0]) : '')).join(' · ');
-      target.innerHTML = '<button class="float-pill" data-action="expand" aria-expanded="false"><span class="float-score-text">' + scores + '</span>' + stateLabel(match, stale) + '<span aria-hidden="true">⌃</span></button>';
+      target.innerHTML = '<button class="float-pill" data-action="expand" aria-expanded="false"><span class="float-score-text">' + scores + '</span>' + (wicketFlash ? ' <span>' + esc(wicketFlash) + '</span>' : '') + stateLabel(match, stale) + '<span aria-hidden="true">⌃</span></button>';
     } else {
+      const selected = prefs.player?.match === match.id ? prefs.player.name : null;
+      const player = selected && cards?.cards?.findLast(card => card.heading === 'Batting' && card.rows.some(row => row.name === selected));
+      const stats = player?.rows.find(row => row.name === selected)?.stats;
+      const playerLine = selected ? '<div class="row small"><span>' + esc(selected) + (stats ? ' · ' + esc(stats[0]) + ' (' + esc(stats[1]) + ')' : '') + '</span><button class="link-button" data-action="clear-player">Clear</button></div>' : '';
       target.innerHTML = '<section class="float-card"><div class="row">' + stateLabel(match, stale) + '<div class="row"><button class="icon-button" aria-label="Appearance" data-action="settings">⚙</button><button class="icon-button" aria-label="Collapse score" data-action="expand">−</button>' +
-        (mini ? '' : '<button class="icon-button" aria-label="Unpin score" data-action="pin">×</button>') + '</div></div>' + teamRows(match) + '<p class="fixture-status">' + esc(caption(match)) + '</p>' +
+        (mini ? '' : '<button class="icon-button" aria-label="Unpin score" data-action="pin">×</button>') + '</div></div>' + teamRows(match) + playerLine + '<p class="fixture-status">' + esc(caption(match)) + '</p>' +
         '<div class="row"><a class="link-button" href="' + fixtureLink(match) + '"' + (mini || remote ? ' target="_blank" rel="noopener"' : '') + '>Scorecard ↗</a>' +
         (!mini && !remote ? '<button class="link-button" data-action="popout">Pop out ↗</button>' : '') + '</div>' +
         (openPrefs ? '<div class="float-settings"><label>Opacity<input type="range" data-pref="opacity" min="55" max="100" value="' + prefs.opacity + '"></label>' +
@@ -235,6 +243,30 @@ async function refreshScorecard() {
   renderDetail();
 }
 
+function pinOnScreen() {
+  const platform = navigator.userAgent;
+  const handheld = /Android|iPhone|iPad|iPod/i.test(platform);
+  if (handheld && location.protocol === 'https:') {
+    const match = new URL('/', location.href);
+    match.searchParams.set('match', widgetTrack());
+    const target = 'krikbuzz-score://pin?url=' + encodeURIComponent(match.href);
+    if (/Android/i.test(platform)) {
+      const fallback = encodeURIComponent(location.href);
+      location.href = 'intent://pin?url=' + encodeURIComponent(match.href) +
+        '#Intent;scheme=krikbuzz-score;package=live.krikbuzz.score;S.browser_fallback_url=' + fallback + ';end';
+    } else {
+      location.href = target;
+    }
+    return;
+  }
+  if (!handheld && window.documentPictureInPicture) pop();
+  else if (!handheld && /Macintosh/i.test(platform)) {
+    const match = new URL('/', location.href);
+    match.searchParams.set('match', widgetTrack());
+    location.href = 'krikbuzz-score://pin?url=' + encodeURIComponent(match.href);
+  }
+}
+
 async function pop() {
   const link = '/scores-widget?match=' + encodeURIComponent(widgetTrack());
   if (!window.documentPictureInPicture) { window.open(link, 'krikbuzz-real', 'popup,width=375,height=330'); return; }
@@ -267,6 +299,12 @@ function click(event) {
   }
   const action = event.target.closest('[data-action]')?.dataset.action;
   if (action === 'refresh') refresh();
+  if (action === 'pin-player') {
+    prefs.player = { name: event.target.closest('[data-player]').dataset.player, match: id };
+    prefs.matchId = id; prefs.pinned = true; pin = true; expanded = true;
+    store(); renderDetail(); updateWidget();
+  }
+  if (action === 'clear-player') { delete prefs.player; store(); updateWidget(); }
   if (action === 'pin') {
     const fromWidget = Boolean(event.target.closest('.float-card'));
     const same = widgetTrack() === id;
@@ -278,6 +316,8 @@ function click(event) {
     store();
     if (!pin) popout?.close();
     renderDetail(); updateWidget();
+    if (pin && !fromWidget) pinOnScreen();
+
   }
   if (action === 'expand') {
     expanded = !expanded; openPrefs = false;
@@ -309,6 +349,12 @@ setInterval(() => {
   if (!streaming) refresh();
 }, 3000);
 setInterval(refreshScorecard, 15000);
+window.addEventListener('krikbuzz-wicket', event => {
+  if (!pin || widgetTrack() !== id) return;
+  wicketFlash = (event.detail.dismissed || 'Wicket') + (event.detail.dismissed ? ' out' : '');
+  updateWidget();
+  setTimeout(() => { wicketFlash = ''; updateWidget(); }, 4000);
+});
 window.addEventListener('online', refresh);
 window.addEventListener('pagehide', () => { scoreStream?.close(); scoreStream = null; streaming = false; });
 window.addEventListener('pageshow', startStream);

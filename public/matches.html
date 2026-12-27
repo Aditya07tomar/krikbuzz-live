@@ -15,10 +15,12 @@
 <body>
 <header class="top"><div class="top-inner">
   <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">↗</span>Krikbuzz<span>Live</span></a>
-  <a class="demo-link" href="/demo">Demo match ↗</a>
+  <button class="button quiet" id="fan-account">Sign in</button>
 </div></header>
 <main id="fixtures">
   <section id="score-detail" hidden aria-label="Match details"></section>
+  <section id="fan-panel" hidden aria-label="Match activity"></section>
+  <section id="player-scorecard" hidden aria-label="Player scorecard"></section>
   <section aria-labelledby="section-title" id="fixtures-list">
     <div class="match-heading board-title"><div><h1 id="section-title">Cricket scores</h1></div><span id="freshness" class="small" role="status"></span></div>
     <div class="board-controls">
@@ -34,5 +36,7 @@
   </section>
 </main>
 <div id="score-float" class="float-root" hidden></div>
+<dialog id="fan-dialog"></dialog>
+<script type="module" src="/fan.js"></script>
 </body>
 </html>

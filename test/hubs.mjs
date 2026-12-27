@@ -11,7 +11,7 @@ const children = [];
 let ws;
 async function start(port) {
   const child = spawn(process.execPath, ['server.mjs'], {
-    env: { ...process.env, DB_PATH: join(directory, 'shared.sqlite'), PORT: port, SEED_DEMO: '0', SHARED_HUB: '1', SIMULATOR: '0', GEMINI_API_KEY: '', ADMIN_EMAIL: 'admin@example.test', ADMIN_PASSWORD: 'test-admin-password' },
+    env: { ...process.env, ENABLE_DEMO: '1', DB_PATH: join(directory, 'shared.sqlite'), PORT: port, SEED_DEMO: '0', SHARED_HUB: '1', SIMULATOR: '0', GEMINI_API_KEY: '', ADMIN_EMAIL: 'admin@example.test', ADMIN_PASSWORD: 'test-admin-password' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   children.push(child);

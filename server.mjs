@@ -10,10 +10,12 @@ import { innings, score, deliver, bucket, buckets, teams, overs } from './cricke
 import { aiEnabled, choose, intent, lines, moderate } from './ai.mjs';
 import { registerActivity, publishActivity, registerRealActivity, updateRealActivities } from './activity.mjs';
 import { authorizedRoanuz, matchMap, readRoanuzBody, roanuzFeed } from './roanuz.mjs';
+import { realFan } from './real-fan.mjs';
 import { realCricket } from './real-cricket.mjs';
 import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
 
 const hashPassword = promisify(scrypt);
+const demoEnabled = process.env.ENABLE_DEMO === '1';
 const root = dirname(fileURLToPath(import.meta.url));
 const path = process.env.DB_PATH || join(root, 'data/krikbuzz.sqlite');
 if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -133,7 +135,7 @@ function tick(forced, seed = false) {
   return committed.ball;
 }
 
-if (!current().seq && process.env.SEED_DEMO !== '0') {
+if (demoEnabled && !current().seq && process.env.SEED_DEMO !== '0') {
   const pattern = [1,0,4,1,2,0,6,1,0,'W',2,1,4,'WD',1,0,4,1,2,0,6,'NB',1,1,0,4];
   for (let i = 0; i < 46; i++) tick(pattern[i % pattern.length], true);
 }
@@ -170,6 +172,16 @@ async function commentaryWorker() {
 const roanuzKey = process.env.ROANUZ_API_KEY;
 const provider = roanuzKey ? roanuzFeed(db, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
 const real = realCricket(db, provider);
+const fan = realFan(db, real, { onWicket: (match, ball) => {
+  pushWicket(db, { match, seq: ball.seq, wicket: true, commentary: ball.dismissed + ' is out.',
+    score: { team: ball.team, runs: ball.total ?? '–', wickets: ball.wickets ?? '–' } }).catch(console.error);
+} });
+if (publicPushKey) setInterval(async () => {
+  try {
+    const ids = statement("SELECT DISTINCT json_extract(data,'$.match') AS id FROM push_subscriptions LIMIT 20").all();
+    await Promise.allSettled(ids.filter(row => /^espn-\d+-\d+$/.test(row.id ?? '')).map(row => fan.availability(row.id)));
+  } catch (error) { console.error(error); }
+}, 9500).unref();
 
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -313,7 +325,7 @@ function rateByIp(req, attempts, limit, span) {
   if (++entry.count > limit) fail(429, 'Too many requests. Try again shortly.');
 }
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const assets = new Set(['/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
+const assets = new Set(['/fan.js', '/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
 const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
@@ -362,6 +374,10 @@ const server = http.createServer(async (req, res) => {
       } else {
         if (!publicPushKey) fail(503, 'Server push is unavailable.');
         if (!validateSubscription(subscription)) fail(400, 'Unsupported browser push subscription.');
+        if (!demoEnabled || subscription.match) {
+          if (typeof subscription.match !== 'string' || !/^espn-\d{1,12}-\d{1,12}$/.test(subscription.match)) fail(400, 'Select a real match.');
+          if (!(await real.fixture(subscription.match))) fail(404, 'Match not found.');
+        }
         statement('INSERT OR REPLACE INTO push_subscriptions VALUES (?,?,?)').run(subscription.endpoint, user.id, JSON.stringify(subscription));
       }
       return json(res, { ok: true });
@@ -411,12 +427,54 @@ const server = http.createServer(async (req, res) => {
     }
     if (is('GET', '/api/matches')) {
       const live = await real.board().catch(() => null);
-      return json(res, { matches: [snapshot(), ...(live ? [...live.live, ...live.upcoming, ...live.results] : [])] });
+      return json(res, { matches: [...(demoEnabled ? [snapshot()] : []), ...(live ? [...live.live, ...live.upcoming, ...live.results] : [])] });
     }
     const routeMatch = route.match(/^\/api\/matches\/([^/]+)\/([^/]+)$/);
     if (routeMatch) {
-      if (routeMatch[1] !== 'demo') fail(404, 'Match not found.');
-      const action = routeMatch[2];
+      const [, matchId, action] = routeMatch;
+      if (/^espn-\d{1,12}-\d{1,12}$/.test(matchId)) {
+        const user = auth(req);
+        if (req.method === 'GET' && action === 'stream') {
+          const match = await real.fixture(matchId);
+          if (!match) fail(404, 'Match not found.');
+          const since = url.searchParams.has('since') ? cursor(url.searchParams.get('since')) : null;
+          const send = (event, data) => {
+            if (res.destroyed) return;
+            if (res.writableLength > 512 * 1024) return res.destroy();
+            res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+          };
+          const unsubscribe = fan.watch(matchId, send);
+          if (!unsubscribe) fail(503, 'Live delivery stream is busy. Try again shortly.');
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
+          res.write('retry: 4000\n\n');
+          send('replay', { balls: fan.recorded(matchId, since === null ? {} : { since }) });
+          const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000);
+          res.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
+          return;
+        }
+        if (req.method === 'GET' && ['balls', 'fan', 'leaderboard', 'chat'].includes(action)) {
+          const match = await fan.availability(matchId);
+          if (action === 'fan') return json(res, fan.state(match, user));
+          if (action === 'leaderboard') return json(res, { leaderboard: fan.leaderboard(matchId) });
+          if (action === 'chat') return json(res, { messages: fan.chat(matchId) });
+          const after = url.searchParams.has('since') ? cursor(url.searchParams.get('since')) : null;
+          const before = url.searchParams.has('before') ? cursor(url.searchParams.get('before')) : null;
+          const balls = fan.recorded(matchId, { since: after, before });
+          return json(res, { balls });
+        }
+        if (req.method === 'POST' && ['ask', 'predictions', 'chat'].includes(action)) {
+          if (action !== 'ask' && !user) fail(401, 'Sign in to continue.');
+          const input = await body(req);
+          const fixture = action === 'chat' ? (await real.fixture(matchId))?.match : await fan.availability(matchId);
+          if (!fixture) fail(404, 'Match not found.');
+          if (action === 'ask') return json(res, await fan.ask(fixture, input.question, req.socket.remoteAddress));
+          if (action === 'chat') return json(res, { message: await fan.say(matchId, user, input.text) }, 201);
+          fan.predict(fixture, user, input);
+          return json(res, fan.state(fixture, user), 201);
+        }
+        fail(404, 'Match action not found.');
+      }
+      if (!demoEnabled || matchId !== 'demo') fail(404, 'Match not found.');
       if (req.method === 'GET') {
         if (action === 'snapshot') return json(res, snapshot());
         if (action === 'leaderboard') return json(res, { leaderboard: board(current().state.fixture) });
@@ -511,7 +569,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    if (req.method === 'GET' && (route === '/' || route === '/scores-widget' || route === '/demo' || route === '/mini' || assets.has(route))) {
+    if (req.method === 'GET' && (route === '/' || route === '/scores-widget' || (demoEnabled && (route === '/demo' || route === '/mini')) || assets.has(route))) {
       const file = join(root, 'public', assets.has(route) ? route.slice(1) : route === '/' || route === '/scores-widget' ? 'matches.html' : 'index.html');
       res.writeHead(200, { 'content-type': types[extname(file)], 'cache-control': 'no-cache' });
       return createReadStream(file).pipe(res);
@@ -573,6 +631,7 @@ function send(socket, packet) {
 function broadcast(event) {
   const packet = frame(JSON.stringify(event));
   for (const socket of sockets) {
+    if (socket.realMatch) continue;
     if (event.type === 'ball') {
       if (event.seq <= socket.lastBallSeq) continue;
       socket.lastBallSeq = event.seq;
@@ -585,23 +644,58 @@ function broadcast(event) {
     if (!socket.replaying) send(socket, packet);
   }
 }
-server.on('upgrade', (req, socket, head) => {
+async function replayRealSocket(socket, id, since, waiting) {
+  await fan.availability(id);
+  let latest = since;
+  const submit = event => send(socket, frame(JSON.stringify(event)));
+  const sendBall = ball => {
+    if (ball.seq <= latest) return true;
+    latest = ball.seq;
+    return submit({ type: 'ball', ...ball });
+  };
+  for (const ball of fan.recorded(id, { since })) {
+    if (!sendBall(ball)) return;
+    if (socket.writableNeedDrain) {
+      const controller = new AbortController();
+      const closed = () => controller.abort();
+      socket.once('close', closed);
+      try { await once(socket, 'drain', { signal: controller.signal }); }
+      catch { return; }
+      finally { socket.off('close', closed); }
+    }
+  }
+  for (const [kind, data] of waiting) {
+    if (kind === 'delivery') { if (!sendBall(data)) return; }
+    else if (!submit({ type: kind, data })) return;
+  }
+  socket.lastBallSeq = latest;
+  socket.replaying = false;
+  submit({ type: 'ready', seq: latest });
+}
+
+server.on('upgrade', async (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
   const key = req.headers['sec-websocket-key'];
   let since;
   try { since = cursor(url.searchParams.get('since')); }
   catch { return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); }
-  if (url.pathname !== '/ws' || url.searchParams.get('matchId') !== 'demo' || req.headers.upgrade?.toLowerCase() !== 'websocket' || req.headers['sec-websocket-version'] !== '13' || typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  const matchId = url.searchParams.get('matchId');
+  const realMatch = /^espn-\d{1,12}-\d{1,12}$/.test(matchId ?? '');
+  const legacy = demoEnabled && matchId === 'demo';
+  if ((!realMatch && !legacy) || url.pathname !== '/ws' || req.headers.upgrade?.toLowerCase() !== 'websocket' || req.headers['sec-websocket-version'] !== '13' || typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  socket.on('error', () => socket.destroy());
+  if (realMatch && !(await real.fixture(matchId).catch(() => null))) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+  if (socket.destroyed) return;
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
   socket.setNoDelay(true);
-  socket.watermark = current().seq;
+  socket.realMatch = realMatch;
+  socket.watermark = realMatch ? since : current().seq;
   socket.lastBallSeq = socket.watermark;
   socket.replayBuffer = [];
   socket.replaying = true;
   socket.alive = true;
   sockets.add(socket);
-  socket.on('error', () => socket.destroy());
   socket.on('close', () => sockets.delete(socket));
   let incoming = Buffer.alloc(0);
   function receive(chunk) {
@@ -621,6 +715,25 @@ server.on('upgrade', (req, socket, head) => {
   }
   socket.on('data', receive);
   if (head.length) receive(head);
+  if (realMatch) {
+    const waiting = [];
+    const stop = fan.watch(matchId, (kind, data) => {
+      if (socket.replaying) {
+        if (waiting.length >= 1024) socket.destroy();
+        else waiting.push([kind, data]);
+        return;
+      }
+      if (kind === 'delivery') {
+        const type = data.seq > socket.lastBallSeq ? 'ball' : 'ball.patch';
+        socket.lastBallSeq = Math.max(data.seq, socket.lastBallSeq);
+        send(socket, frame(JSON.stringify({ type, ...data })));
+      } else send(socket, frame(JSON.stringify({ type: kind, data })));
+    });
+    if (!stop) return socket.end(frame(Buffer.from([3, 245]), 8));
+    socket.on('close', stop);
+    replayRealSocket(socket, matchId, since, waiting).catch(() => socket.destroy());
+    return;
+  }
   function replay(after) {
     if (socket.destroyed) return;
     const batch = statement('SELECT seq,data FROM balls WHERE seq>? AND seq<=? ORDER BY seq LIMIT 100').all(after, socket.watermark);
@@ -643,7 +756,7 @@ setInterval(() => {
 }, 20000).unref();
 if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(db, real).catch(console.error), 25000).unref();
 if (process.env.AI_WORKER !== '0') setInterval(() => commentaryWorker().catch(console.error), 850).unref();
-if (process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
+if (demoEnabled && process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
   console.log('Krikbuzz Live http://' + server.address().address + ':' + server.address().port);
 });
