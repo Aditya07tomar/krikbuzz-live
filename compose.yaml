@@ -1,0 +1,14 @@
+services:
+  krikbuzz:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - match-data:/data
+
+volumes:
+  match-data:

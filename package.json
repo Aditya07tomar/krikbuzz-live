@@ -1,0 +1,18 @@
+{
+  "name": "krikbuzz-live",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test test/cricket.test.mjs",
+    "test:contract": "node test/contract.mjs",
+    "test:hubs": "node test/hubs.mjs"
+  },
+  "optionalDependencies": {
+    "web-push": "3.6.7",
+    "redis": "5.8.2"
+  }
+}

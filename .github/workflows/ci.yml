@@ -1,0 +1,19 @@
+name: Krikbuzz checks
+on: [push, pull_request]
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test test/cricket.test.mjs
+      - run: node test/contract.mjs
+      - run: node test/hubs.mjs
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh native/macos/build.sh
+      - run: codesign --verify --deep --strict "build/Krikbuzz Score.app"

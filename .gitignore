@@ -1,0 +1,13 @@
+.env
+data/
+build/
+.gradle/
+*.sqlite*
+.DS_Store
+node_modules/
+bin/
+obj/
+local.properties
+*.xcodeproj/
+native/ios/Generated*Info.plist
+native/ios/Score.entitlements
