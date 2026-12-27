@@ -65,6 +65,7 @@ export async function checkPasswordBreach(password) {
 }
 
 export function verificationMailer(env) {
+  if (env.EMAIL_SIGNUP_DISABLED === '1') return null;
   const providers = [];
   const from = env.OTP_FROM ?? '';
   const sender = from.includes('<') ? from.slice(from.lastIndexOf('<') + 1).replace(/>$/, '').trim() : from;
@@ -169,7 +170,7 @@ export async function createAuth(database, { secret, mail, cache, secure = true,
       securePassword(input.password);
       if (await screenPassword(input.password)) fail(400, 'Choose a password that has not appeared in a known breach.');
     }
-    if (!mail) fail(503, 'Email verification is temporarily unavailable.');
+    if (!mail) fail(503, 'Email signup is unavailable. Use the reviewer login if one was provided.');
     const password = signup ? await hashPassword(input.password) : null;
     const code = String(randomInt(100000, 1000000));
     const time = now();

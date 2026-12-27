@@ -21,7 +21,7 @@ import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
 const demoEnabled = process.env.ENABLE_DEMO === '1';
 const production = process.env.NODE_ENV === 'production';
 const legacyDemo = demoEnabled && !production;
-const frontend = process.env.FRONTEND_URL;
+const frontend = process.env.FRONTEND_URL || process.env.RENDER_EXTERNAL_URL;
 function validateFields(input, action) {
   if (!validFields(action, input)) fail(400, 'Missing, invalid or unexpected request field.');
 }
@@ -37,7 +37,7 @@ if (production) {
   if (!process.env.DATABASE_URL && process.env.DB_PATH?.startsWith('/tmp/') && process.env.ALLOW_EPHEMERAL_SQLITE !== '1') {
     throw new Error('Use a persistent DB_PATH or explicitly allow disposable SQLite for a preview.');
   }
-  const settings = productionSettings.safeParse(process.env);
+  const settings = productionSettings.safeParse({ ...process.env, FRONTEND_URL: frontend });
   if (!settings.success) throw new Error('Invalid production settings: ' + settings.error.issues.map(issue => issue.path.join('.')).join(', '));
 }
 let redisPublisher, redisSubscriber;
@@ -233,6 +233,10 @@ if (process.argv.includes('--migrate-only')) {
   process.exit(0);
 }
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
+if (process.env.REVIEWER_EMAIL && credentials(process.env.REVIEWER_PASSWORD)) {
+  await storage.prepare(`INSERT INTO users(email,name,password,role,verified) VALUES (?,?,?,'fan',1) ON CONFLICT(email) DO NOTHING`)
+    .run(process.env.REVIEWER_EMAIL.trim().toLowerCase(), 'Match reviewer', await accounts.hashPassword(process.env.REVIEWER_PASSWORD));
+}
 const digest = token => createHash('sha256').update(token).digest('hex');
 function publicUser(user) {
   return { id: user.id, email: user.email, name: user.name, role: user.role };

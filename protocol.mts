@@ -45,11 +45,15 @@ export const productionSettings = z.object({
   SMTP_PORT: z.string().regex(/^\d{1,5}$/).optional(),
   SMTP_USER: z.string().min(1).optional(),
   SMTP_PASSWORD: z.string().min(1).optional(),
-  OTP_FROM: z.string().min(5).max(254),
+  OTP_FROM: z.string().min(5).max(254).optional(),
+  EMAIL_SIGNUP_DISABLED: z.enum(['0','1']).optional(),
+  REVIEWER_EMAIL: z.email().optional(),
+  REVIEWER_PASSWORD: z.string().min(14).max(160).optional(),
   REDIS_URL: z.url().refine(value => /^rediss?:\/\//.test(value)),
   DB_PATH: z.string().min(1).refine(value => value !== ':memory:').optional(),
   DATABASE_URL: z.url().refine(value => /^postgres(?:ql)?:\/\//.test(value)).optional(),
   ENABLE_DEMO: z.string().optional().refine(value => value !== '1')
 }).refine(env => Boolean(env.DATABASE_URL || env.DB_PATH), { path: ['DATABASE_URL'], message: 'Configure durable storage.' })
-  .refine(env => Boolean(env.RESEND_API_KEY || env.BREVO_API_KEY || env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD),
-    { path: ['RESEND_API_KEY'], message: 'Configure Resend, Brevo, or SMTP.' });
+  .refine(env => env.EMAIL_SIGNUP_DISABLED === '1' ? Boolean(env.REVIEWER_EMAIL && env.REVIEWER_PASSWORD) :
+    Boolean(env.OTP_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY || env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD)),
+    { path: ['OTP_FROM'], message: 'Configure a mail transport or explicitly configure a reviewer deployment.' });

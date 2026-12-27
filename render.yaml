@@ -2,6 +2,7 @@ services:
   - type: web
     name: krikbuzz-live
     runtime: docker
+    region: oregon
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
@@ -13,15 +14,13 @@ services:
         value: '1'
       - key: DATABASE_URL
         sync: false
-      - key: FRONTEND_URL
-        sync: false
       - key: REDIS_URL
         sync: false
       - key: OTP_SECRET
         generateValue: true
-      - key: RESEND_API_KEY
-        sync: false
-      - key: OTP_FROM
-        sync: false
-      - key: PROXY_SHARED_SECRET
+      - key: EMAIL_SIGNUP_DISABLED
+        value: '1'
+      - key: REVIEWER_EMAIL
+        value: reviewer@krikbuzz.example
+      - key: REVIEWER_PASSWORD
         sync: false

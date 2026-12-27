@@ -66,3 +66,19 @@ The two-hub test runs separate API processes against one SQLite database on the 
 For OTP, production environment, schema updates and the verification matrix, see [Production deployment](PRODUCTION.md).
 
 Run `npm run build` to create the Cloudflare Pages bundle in `dist/`. The [deployment guide](PRODUCTION.md) covers Neon, Upstash, email and verification.
+
+## Evaluation
+
+- Public scoreboards, real fixture replay, scorecards, charts, XIs, share and mini-score are available without login.
+- For the hosted review deployment use `reviewer@krikbuzz.example` and the dedicated password provided with the submission. It is a verified fan account. Local development uses the OTP printed to the server console. Live inbox signup requires a configured email sender.
+- Predictions, chat, and match Q&A are available to verified fans. Gemini is optional for match facts. Android and iOS builds pass CI. Overlay permissions and signed Live Activity delivery still need device verification.
+- The required REST paths and `/ws?matchId=…&since=…` entry point are covered by the contract tests. The real-match default leaves the simulator disabled.
+
+See [architecture and trade-offs](ARCHITECTURE.md) and the [deployment and test record](PRODUCTION.md).
+
+### AI usage log
+
+| Use | Verification |
+| --- | --- |
+| Codex assisted with UI, backend, tests and deployment configuration | Node unit and HTTP integration suites, Playwright and public GitHub CI |
+| Optional Gemini selects commentary and match facts, and moderates chat | Server-generated facts bound the responses. Deterministic fallback and moderation behavior are tested |
