@@ -54,3 +54,14 @@ test('major ICC events and senior international fixtures outrank league and yout
     ]);
   }
 });
+
+test('an explicit result moves to Results while a toss stays Live', () => {
+  const events = ['Match tied (Rajasthan won the Super Over)', 'Rajasthan won the toss', 'Match tied (Super Over to follow)']
+    .map((longSummary, index) => ({ id: String(index + 1), date: '2026-12-27T11:00:00Z',
+      fullStatus: { type: { state: 'in' }, longSummary },
+      competitors: [{ id: 3, name: 'A' }, { id: 7, name: 'B' }]
+    }));
+  const board = normalizeBoard({ sports: [{ leagues: [{ id: '49', name: 'Regional Cup', events }] }] });
+  assert.deepEqual(board.results.map(match => match.id), ['espn-49-1']);
+  assert.deepEqual(board.live.map(match => match.id), ['espn-49-2', 'espn-49-3']);
+});

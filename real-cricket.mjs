@@ -23,7 +23,10 @@ export function normalizeBoard(payload) {
   for (const league of cricket.leagues) {
     if (!/^\d+$/.test(league.id)) continue;
     for (const event of league.events ?? []) {
-      const state = group[event.fullStatus?.type?.state ?? event.status];
+      const providerState = group[event.fullStatus?.type?.state ?? event.status];
+      const detail = event.fullStatus?.longSummary || event.fullStatus?.summary || event.summary || '';
+      const finished = /^match (?:over|drawn|abandoned|tied)[.!]?$/i.test(detail) || /\bwon (?:by|the super over)\b/i.test(detail);
+      const state = providerState === 'live' && finished ? 'results' : providerState;
       if (!state || !/^\d+$/.test(event.id) || !Number.isFinite(Date.parse(event.date))) continue;
       const teams = (event.competitors ?? []).map(team => ({
         id: String(team.id), name: team.displayName || team.name, code: team.abbreviation || team.name,
@@ -35,7 +38,7 @@ export function normalizeBoard(payload) {
         id, title: event.name || teams.map(team => team.name).join(' vs '),
         league: league.name, date: event.date, state, teams, priority: priority(league.name, event, teams), venue: event.location || '',
         scheduledTime: event.timeValid !== false, matchLabel: event.description || '',
-        detail: event.fullStatus?.longSummary || event.fullStatus?.summary || event.summary || '',
+        detail,
         battingTeamId: String(event.fullStatus?.battingTeamId ?? '')
       });
     }
@@ -120,8 +123,9 @@ export function realCricket(db) {
     return task;
   }
 
-  async function board() {
-    const data = await cached('board:ranked', lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS, async () => {
+  async function board(force = false) {
+    const ttl = lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS;
+    const data = await cached('board:ranked', force ? 0 : ttl, async () => {
       const board = normalizeBoard(await loadJSON(BOARD));
       const at = Date.now();
       db.exec('BEGIN IMMEDIATE');
@@ -159,8 +163,9 @@ export function realCricket(db) {
   async function poll() {
     if (polling || !watchers.size) return;
     polling = true;
+    const started = Date.now();
     try {
-      const current = await board();
+      const current = await board(lastSignature !== undefined);
       const signature = JSON.stringify([current.stale, current.live, current.upcoming, current.results]);
       const change = signature !== lastSignature;
       lastSignature = signature;
@@ -169,7 +174,8 @@ export function realCricket(db) {
       for (const watcher of watchers) watcher('unavailable', {});
     } finally {
       polling = false;
-      if (watchers.size) timer = setTimeout(poll, lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS);
+      const interval = lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS;
+      if (watchers.size) timer = setTimeout(poll, Math.max(0, interval - (Date.now() - started)));
     }
   }
   function watch(send) {
