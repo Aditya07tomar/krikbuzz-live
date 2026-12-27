@@ -1,6 +1,20 @@
 const BOARD = 'https://site.api.espn.com/apis/personalized/v2/scoreboard/header?sport=cricket&region=in&tz=Asia%2FKolkata';
 const summaries = 'https://site.web.api.espn.com/apis/site/v2/sports/cricket/';
 const group = { in: 'live', pre: 'upcoming', post: 'results' };
+const featuredLeague = /\b(?:indian premier league|women.s premier league|big bash|the hundred|pakistan super league|caribbean premier league|sa20|ilt20|major league cricket)\b/i;
+const worldEvent = /\b(?:world cup|world test championship|champions trophy|asia cup)\b/i;
+const development = /\b(?:under[- ]?19|u[- ]?19|under[- ]?23|u[- ]?23|emerging|development)\b/i;
+const parsedInterval = Number(process.env.CRICKET_POLL_MS || 5000);
+export const LIVE_POLL_MS = Number.isFinite(parsedInterval) ? Math.min(60000, Math.max(3000, parsedInterval)) : 5000;
+
+function priority(league, event, teams) {
+  const junior = development.test(league);
+  if (!junior && worldEvent.test(league)) return 0;
+  const international = teams.every(team => team.national) || event.notes?.some(note =>
+    note.type === 'matchnumber' && /\b(?:Test|ODI|T20I) no\./i.test(note.text ?? ''));
+  if (!junior && international) return 1;
+  return featuredLeague.test(league) ? 2 : 3;
+}
 
 export function normalizeBoard(payload) {
   const cricket = payload.sports?.find(sport => sport.slug === 'cricket' || sport.name?.toLowerCase() === 'cricket') ?? payload.sports?.[0];
@@ -13,13 +27,13 @@ export function normalizeBoard(payload) {
       if (!state || !/^\d+$/.test(event.id) || !Number.isFinite(Date.parse(event.date))) continue;
       const teams = (event.competitors ?? []).map(team => ({
         id: String(team.id), name: team.displayName || team.name, code: team.abbreviation || team.name,
-        score: typeof team.score === 'string' ? team.score.trim() : '', winner: team.winner === true
+        score: typeof team.score === 'string' ? team.score.trim() : '', winner: team.winner === true, national: team.isNational === true
       })).filter(team => team.name);
       if (teams.length !== 2) continue;
       const id = 'espn-' + league.id + '-' + event.id;
       fixtures.set(id, {
         id, title: event.name || teams.map(team => team.name).join(' vs '),
-        league: league.name, date: event.date, state, teams, venue: event.location || '',
+        league: league.name, date: event.date, state, teams, priority: priority(league.name, event, teams), venue: event.location || '',
         scheduledTime: event.timeValid !== false, matchLabel: event.description || '',
         detail: event.fullStatus?.longSummary || event.fullStatus?.summary || event.summary || '',
         battingTeamId: String(event.fullStatus?.battingTeamId ?? '')
@@ -28,10 +42,11 @@ export function normalizeBoard(payload) {
   }
   const date = fixture => Date.parse(fixture.date);
   const rows = [...fixtures.values()];
+  const rank = (a, b) => a.priority - b.priority;
   return {
-    live: rows.filter(row => row.state === 'live').sort((a, b) => Number(b.teams.some(team => team.score)) - Number(a.teams.some(team => team.score)) || date(b) - date(a)),
-    upcoming: rows.filter(row => row.state === 'upcoming').sort((a, b) => date(a) - date(b)),
-    results: rows.filter(row => row.state === 'results').sort((a, b) => date(b) - date(a))
+    live: rows.filter(row => row.state === 'live').sort((a, b) => rank(a, b) || Number(b.teams.some(team => team.score)) - Number(a.teams.some(team => team.score)) || date(b) - date(a)),
+    upcoming: rows.filter(row => row.state === 'upcoming').sort((a, b) => rank(a, b) || date(a) - date(b)),
+    results: rows.filter(row => row.state === 'results').sort((a, b) => rank(a, b) || date(b) - date(a))
   };
 }
 
@@ -56,7 +71,12 @@ async function loadJSON(url) {
   const response = await fetch(url, {
     headers: { accept: 'application/json' }, signal: AbortSignal.timeout(6500), redirect: 'error'
   });
-  if (!response.ok) throw new Error('Score provider returned HTTP ' + response.status);
+  if (!response.ok) {
+    const retry = response.headers.get('retry-after');
+    const seconds = Number(retry);
+    const retryMs = retry && Number.isFinite(seconds) ? seconds * 1000 : Math.max(0, Date.parse(retry) - Date.now()) || 0;
+    throw Object.assign(new Error('Score provider returned HTTP ' + response.status), { retryMs });
+  }
   return response.json();
 }
 
@@ -71,6 +91,11 @@ export function realCricket(db) {
   const writeMatch = db.prepare('INSERT OR REPLACE INTO cricket_fixtures VALUES (?,?,?)');
   const inflight = new Map();
   const failures = new Map();
+  const watchers = new Set();
+  let timer;
+  let polling = false;
+  let lastBoard;
+  let lastSignature;
 
   function cached(id, ttl, fetchValue) {
     const row = read.get(id);
@@ -87,7 +112,7 @@ export function realCricket(db) {
       failures.delete(id);
       return { value, at, stale: false };
     }).catch(error => {
-      failures.set(id, Date.now() + 15000);
+      failures.set(id, Date.now() + Math.max(15000, error.retryMs ?? 0));
       if (row) return result(true);
       throw error;
     }).finally(() => inflight.delete(id));
@@ -96,7 +121,7 @@ export function realCricket(db) {
   }
 
   async function board() {
-    const data = await cached('board', 20000, async () => {
+    const data = await cached('board:ranked', lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS, async () => {
       const board = normalizeBoard(await loadJSON(BOARD));
       const at = Date.now();
       db.exec('BEGIN IMMEDIATE');
@@ -109,7 +134,8 @@ export function realCricket(db) {
       }
       return board;
     });
-    return { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
+    lastBoard = { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
+    return lastBoard;
   }
 
   async function fixture(id) {
@@ -130,5 +156,34 @@ export function realCricket(db) {
     const data = await cached(match.id, match.state === 'live' ? 20000 : 90000, async () => normalizeCards(await loadJSON(uri)));
     return { cards: data.value, cardAt: data.at, cardStale: data.stale };
   }
-  return { board, fixture, scorecard };
+  async function poll() {
+    if (polling || !watchers.size) return;
+    polling = true;
+    try {
+      const current = await board();
+      const signature = JSON.stringify([current.stale, current.live, current.upcoming, current.results]);
+      const change = signature !== lastSignature;
+      lastSignature = signature;
+      for (const watcher of watchers) watcher(change ? 'scores' : 'freshness', change ? current : { at: current.at });
+    } catch {
+      for (const watcher of watchers) watcher('unavailable', {});
+    } finally {
+      polling = false;
+      if (watchers.size) timer = setTimeout(poll, lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS);
+    }
+  }
+  function watch(send) {
+    watchers.add(send);
+    if (lastBoard) send('scores', lastBoard);
+    if (!timer && !polling) poll();
+    return () => {
+      watchers.delete(send);
+      if (!watchers.size) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+  }
+
+  return { board, fixture, scorecard, watch };
 }

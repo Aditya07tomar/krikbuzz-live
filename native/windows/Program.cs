@@ -155,7 +155,7 @@ sealed class ScoreWindow : Window
         title.Content = $"{lead.GetProperty("code")} {Score(lead).Split(" (")[0]}{indicator}";
         details.Text = string.Join("\n", teams.Select(team => $"{team.GetProperty("name")} {Score(team)}")) +
             "\n" + fixture.GetProperty("detail").GetString();
-        await Task.Delay(20000, ct);
+        await Task.Delay(5000, ct);
     }
 
     async Task Connect(CancellationToken ct)

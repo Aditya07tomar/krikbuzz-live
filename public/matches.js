@@ -18,6 +18,8 @@ let openPrefs = false;
 let pin;
 let popout;
 let refreshing = false;
+let scoreStream;
+let streaming = false;
 
 function stored() {
   try { return JSON.parse(localStorage.getItem('krikbuzz.realWidget')) || {}; }
@@ -59,7 +61,7 @@ function caption(match) {
 }
 function card(match) {
   return '<a class="panel fixture-card" href="' + fixtureLink(match) + '"><div class="fixture-bar"><span class="league">' + esc(match.league) +
-    '</span>' + stateLabel(match, board.stale) + '</div>' + teamRows(match) + '<p class="fixture-status">' + esc(caption(match)) + '</p></a>';
+    '</span>' + stateLabel(match, board.stale) + '</div>' + teamRows(match) + '<p class="fixture-status">' + esc(match.state === 'results' ? caption(match) + ' · ' + day(match.date) : caption(match)) + '</p></a>';
 }
 
 function renderBoard() {
@@ -86,11 +88,12 @@ function renderBoard() {
     grid.innerHTML = '<p class="panel empty">' + message + '</p>';
     return;
   }
-  let lastDay;
+  const hasInternational = matches.some(match => match.priority <= 1);
+  let previous;
   grid.innerHTML = matches.map(match => {
-    const label = day(match.date);
-    const heading = group !== 'live' && label !== lastDay ? '<h2 class="day-heading">' + esc(label) + '</h2>' : '';
-    lastDay = label;
+    const category = match.priority <= 1 ? 'International' : 'Other matches';
+    const heading = hasInternational && category !== previous ? '<h2 class="day-heading">' + category + '</h2>' : '';
+    previous = category;
     return heading + card(match);
   }).join('');
 }
@@ -170,12 +173,48 @@ async function refresh() {
       } catch { if (widgetMatch?.match.id === pinnedId) widgetMatch.stale = true; }
     }
     updateWidget();
-    if (id && !mini && focusedMatch) {
-      try { cards = await get('/api/cricket/' + track + '/scorecard'); cardProblem = false; }
-      catch { cardProblem = true; if (cards) cards.cardStale = true; }
-      renderDetail();
-    }
+    if (id && !cards) await refreshScorecard();
   } finally { refreshing = false; }
+}
+
+function applyStreamBoard(data) {
+  board = data;
+  failure = false;
+  const byId = [...data.live, ...data.upcoming, ...data.results];
+  const find = key => key === 'featured' ? byId[0] : byId.find(match => match.id === key);
+  const current = find(track);
+  if (id || mini) {
+    if (current) focusedMatch = { match: current, at: data.at, stale: data.stale };
+    else if (focusedMatch) focusedMatch.stale = true;
+  }
+  const pinned = find(widgetTrack());
+  if (pinned) widgetMatch = { match: pinned, at: data.at, stale: data.stale };
+  else if (widgetMatch) widgetMatch.stale = true;
+  if (!mini) { renderBoard(); renderDetail(); }
+  updateWidget();
+}
+function startStream() {
+  if (!('EventSource' in window) || scoreStream) return;
+  scoreStream = new EventSource('/api/cricket/stream');
+  scoreStream.addEventListener('scores', event => {
+    streaming = true;
+    applyStreamBoard(JSON.parse(event.data));
+  });
+  scoreStream.addEventListener('freshness', event => {
+    if (!board) return;
+    board.at = JSON.parse(event.data).at;
+    if (!mini) $('#freshness').textContent = (board.stale ? 'Saved at ' : 'Updated ') + time(board.at);
+  });
+  scoreStream.addEventListener('unavailable', () => {
+    if (!board) { failure = true; if (!mini) renderBoard(); }
+  });
+  scoreStream.onerror = () => { streaming = false; refresh(); };
+}
+async function refreshScorecard() {
+  if (!id || mini || !focusedMatch) return;
+  try { cards = await get('/api/cricket/' + track + '/scorecard'); cardProblem = false; }
+  catch { cardProblem = true; if (cards) cards.cardStale = true; }
+  renderDetail();
 }
 
 async function pop() {
@@ -247,5 +286,11 @@ renderBoard();
 renderDetail();
 updateWidget();
 refresh();
-setInterval(refresh, 20000);
+startStream();
+setInterval(() => {
+  if (!streaming) refresh();
+}, 5000);
+setInterval(refreshScorecard, 15000);
 window.addEventListener('online', refresh);
+window.addEventListener('pagehide', () => { scoreStream?.close(); scoreStream = null; streaming = false; });
+window.addEventListener('pageshow', startStream);

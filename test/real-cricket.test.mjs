@@ -31,3 +31,26 @@ test('scorecards retain zeroes and skip players with no figures', () => {
   assert.equal(cards[0].rows.length, 1);
   assert.deepEqual(cards[1].rows[0].stats, ['2.3', '0', '7', '1']);
 });
+
+test('major ICC events and senior international fixtures outrank league and youth matches in every tab', () => {
+  const fixture = (id, status, isNational) => ({
+    id: String(id), status, date: '2026-12-27T11:00:00Z',
+    competitors: [{ id: 2, name: 'A', isNational }, { id: 3, name: 'B', isNational }]
+  });
+  const leagues = [
+    { name: 'County Championship', national: false },
+    { name: 'ICC Under-19 World Cup', national: true },
+    { name: 'Indian Premier League', national: false },
+    { name: 'Australia tour of England', national: true },
+    { name: 'ICC Women’s T20 World Cup', national: true }
+  ].map(({ name, national }, index) => ({
+    id: String(index + 1), name,
+    events: ['in', 'pre', 'post'].map((state, offset) => fixture(index * 3 + offset + 1, state, national))
+  }));
+  const matches = normalizeBoard({ sports: [{ slug: 'cricket', leagues }] });
+  for (const rows of Object.values(matches)) {
+    assert.deepEqual(rows.map(match => match.league).slice(0, 3), [
+      'ICC Women’s T20 World Cup', 'Australia tour of England', 'Indian Premier League'
+    ]);
+  }
+});

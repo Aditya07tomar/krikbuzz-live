@@ -363,6 +363,20 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, { ok: true });
     }
+    if (is('GET', '/api/cricket/stream')) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform',
+        'x-accel-buffering': 'no', connection: 'keep-alive'
+      });
+      res.write('retry: 4000\n\n');
+      const unsubscribe = real.watch((event, data) => {
+        if (res.destroyed) return;
+        if (res.writableLength > 512 * 1024) return res.destroy();
+        res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+      });
+      res.on('close', unsubscribe);
+      return;
+    }
     if (is('GET', '/api/cricket')) {
       try { return json(res, await real.board()); }
       catch { fail(503, 'The live cricket feed is temporarily unavailable.'); }

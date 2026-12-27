@@ -277,7 +277,7 @@ public final class ScoreService extends Service {
                         real = data.optJSONObject("match");
                         live = !data.optBoolean("stale");
                         draw();
-                        main.postDelayed(reconnect, 20000);
+                        main.postDelayed(reconnect, 5000);
                     });
                 } catch (Exception error) { retry(connection); }
             }
