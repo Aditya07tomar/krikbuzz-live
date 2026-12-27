@@ -10,6 +10,17 @@ struct Score: Decodable {
     let ballsLeft: Int
     let active: [String]
 }
+struct RealFixture: Decodable {
+    struct Match: Decodable {
+        struct Team: Decodable { let id: String; let name: String; let code: String; let score: String }
+        let teams: [Team]
+        let state: String
+        let detail: String
+        let battingTeamId: String
+    }
+    let match: Match
+    let stale: Bool
+}
 struct Snapshot: Decodable { let seq: Int; let score: Score }
 struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?; let batter: String?; let bowler: String?; let event: String? }
 
@@ -24,6 +35,8 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
     var socket: URLSessionWebSocketTask?
     var loop: Task<Void, Never>?
     var score: Score?
+    var real: RealFixture?
+    var tracking = "featured"
     var seq = 0
     var expanded = false
     var connected = false
@@ -121,6 +134,7 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
             preferences.set(url.absoluteString, forKey: "server")
             seq = 0
             score = nil
+            real = nil
             stop()
             pin()
         }
@@ -139,7 +153,16 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
         let display = score.map { "\($0.team)  \($0.runs)/\($0.wickets)  ·  \($0.overs) ov" } ?? "Connecting…"
         headline.title = display + (connected ? "  •" : "  ◌")
         headline.contentTintColor = NSColor(calibratedRed: 0.80, green: 0.98, blue: 0.48, alpha: 1)
-        if let s = score {
+        if let real {
+            let match = real.match
+            let lead = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty })
+                ?? match.teams.first(where: { !$0.score.isEmpty })
+            let compact = lead.map { $0.code + "  " + ($0.score.components(separatedBy: " (").first ?? $0.score) }
+                ?? match.teams.map(\.code).joined(separator: " · ")
+            let status = !connected || real.stale ? "  ◌" : match.state == "live" ? "  •" : ""
+            headline.title = compact + status
+            detail.stringValue = match.teams.map { $0.name + ($0.score.isEmpty ? "" : "  " + $0.score) }.joined(separator: "\n") + "\n" + match.detail
+        } else if let s = score {
             let rate = s.runRate.map { String(format: "%.2f", $0) } ?? "–"
             let chase = s.needed.map { " · Need \($0) from \(s.ballsLeft)" } ?? ""
             detail.stringValue = "RR \(rate)\(chase)\n" + s.active.joined(separator: " · ") + "\n" + lastBall
@@ -170,7 +193,7 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
         guard loop == nil else { return }
         loop = Task {
             while !Task.isCancelled {
-                do { try await stream() }
+                do { try await followMatch() }
                 catch {
                     if Task.isCancelled { break }
                     connected = false
@@ -180,8 +203,34 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
             }
         }
     }
-    func stream() async throws {
-        let base = configuredURL
+    func followMatch() async throws {
+        var components = URLComponents(url: configuredURL, resolvingAgainstBaseURL: false)!
+        let id = components.queryItems?.first(where: { $0.name == "match" })?.value
+        if id == "demo" || components.path == "/demo" {
+            tracking = "demo"
+        } else if let id, id.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil {
+            tracking = id
+        } else {
+            tracking = "featured"
+        }
+        components.query = nil
+        components.fragment = nil
+        if components.path == "/demo" { components.path = "" }
+        let base = components.url!
+        if tracking == "demo" {
+            try await stream(base)
+            return
+        }
+        let url = base.appendingPathComponent("api/cricket/" + tracking)
+        let (data, response) = try await URLSession.shared.data(from: url)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        real = try JSONDecoder().decode(RealFixture.self, from: data)
+        connected = true
+        redraw()
+        try await Task.sleep(for: .seconds(20))
+    }
+    func stream(_ base: URL) async throws {
         if seq == 0 {
             let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("api/matches/demo/snapshot"))
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)

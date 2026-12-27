@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-A live India–Australia T10 match centre. Watch the demo, catch up on missed deliveries, predict the next over, chat, and ask questions grounded in the scorecard.
+Follow real cricket scores, upcoming fixtures, and recent results. The separate India–Australia T10 demo includes ball-by-ball replay, predictions, chat, and grounded Ask.
 
 ## Local match
 
@@ -10,11 +10,17 @@ Node.js 24 is sufficient for the core service. Start it with:
 node --env-file-if-exists=.env server.mjs
 ~~~
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The demo delivers a ball every 2.5 seconds and cycles through fixtures. The SQLite file lives at `data/krikbuzz.sqlite`. Set `DB_PATH` to use a separate file. Docker Compose is another local option with `docker compose up --build`.
+Open the [live match board](http://127.0.0.1:3000). The [demo match](http://127.0.0.1:3000/demo) delivers a ball every 2.5 seconds and cycles through fixtures. The SQLite file lives at `data/krikbuzz.sqlite`. Set `DB_PATH` to use a separate file. Docker Compose is another local option with `docker compose up --build`.
 
 Copy [.env.example](.env.example) to `.env` to configure credentials. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` before starting to seed an admin account. Signups are always fans. Set `GEMINI_API_KEY` for Gemini commentary selection, moderation, question intent, and innings highlights. The app can run locally with deterministic commentary, a word filter, and common scorecard questions when no key is configured.
 
 For background wicket alerts in supported browsers, run `npm install`, generate VAPID keys with `npx web-push generate-vapid-keys`, and set the three `VAPID_*` variables. Sign in and enable **Wicket alerts** from the account menu. Without VAPID, local browser notifications require the match to remain open in a background tab. On a public deployment use HTTPS, set `COOKIE_SECURE=1`, and mount a persistent volume. The reverse proxy must forward WebSocket upgrades.
+
+## Real match coverage
+
+The match board and batting and bowling scorecards use public ESPN score data. The board refreshes about every 20 seconds and shows the last successful response when ESPN is unavailable. Upcoming fixtures and results cover the provider’s current scoreboard window. Real match pages offer scorecards and pinning. The simulator still supports the evaluation WebSocket and ball-by-ball contract, predictions, live chat, and Ask at `/demo`.
+
+Companions follow a real featured match by default. Copy a match page URL with `?match=espn-…` to follow that specific fixture. Use the server's `/demo` URL to follow the simulator. On iPhone, a Live Activity requires a match in progress and APNs configuration.
 
 ## Score companions
 
@@ -25,12 +31,12 @@ For background wicket alerts in supported browsers, run `npm install`, generate 
 | iPhone | From [native/ios](native/ios), run `xcodegen generate` with Xcode and XcodeGen installed. Set signing and enable Push Notifications for the app target. Install on a device, enter the HTTPS match URL, then tap **Follow live score**. Configure APNs credentials on the server with a topic matching the signed app bundle ID. Use the sandbox endpoint for development profiles and production for distribution. The Lock Screen and Dynamic Island use Apple’s update cadence, prioritizing wickets and over ends. |
 | Windows | On a Windows .NET 8 SDK machine run `dotnet run --project native/windows -- https://your-match-host`. The window is topmost, with expandable details, drag handle, theme and opacity controls. |
 
-The Mac, Android, and Windows clients use the same snapshot and WebSocket as the website, and stay active independently of the browser. In the website, **Pin score** toggles the in-page card. Its expanded view offers **Pop out** in browsers with Document Picture-in-Picture, with a regular compact browser-window fallback.
+The Mac, Android, and Windows clients refresh real scores independently of the browser. For the simulator they use its snapshot and WebSocket. In the website, **Pin score** toggles the in-page card. Its expanded view offers **Pop out** in browsers with Document Picture-in-Picture, with a regular compact browser-window fallback.
 
 ## Verification
 
 ~~~sh
-node --test test/cricket.test.mjs
+node --test test/*.test.mjs
 node test/contract.mjs
 node test/hubs.mjs
 ~~~

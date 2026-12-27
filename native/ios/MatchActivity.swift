@@ -11,10 +11,13 @@ struct MatchActivity: ActivityAttributes {
         let ballsLeft: Int
         let updated: Int
         let result: String?
+        var displayScore: String? = nil
+        var matchNote: String? = nil
 
-        var score: String { "\(runs)/\(wickets)" }
-        var summary: String { result ?? needed.map { "Need \($0) from \(ballsLeft)" } ?? "\(overs) overs" }
+        var score: String { displayScore ?? "\(runs)/\(wickets)" }
+        var summary: String { result ?? matchNote ?? needed.map { "Need \($0) from \(ballsLeft)" } ?? "\(overs) overs" }
     }
     let fixture: Int
     let matchURL: URL
+    var realMatchId: String? = nil
 }

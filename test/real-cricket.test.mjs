@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { normalizeBoard, normalizeCards } from '../real-cricket.mjs';
+
+test('the board separates states and preserves multi-innings scores and unknown start times', () => {
+  const fixture = (id, status, year, score = '') => ({
+    id, status, date: year + '-12-27T11:00:00Z', timeValid: false, name: 'A v B',
+    competitors: [{ id: 2, name: 'A', score }, { id: 3, name: 'B', score: '' }]
+  });
+  const board = normalizeBoard({ sports: [{ slug: 'cricket', leagues: [{ id: '4', name: 'Tests', events: [
+    fixture('10', 'in', 2026, '245 & 106/3 (42 ov)'),
+    fixture('11', 'pre', 2027),
+    fixture('12', 'post', 2025, '98'),
+    fixture('13', 'post', 2026, '106'),
+    fixture('14', 'pre', 2026)
+  ] }] }] });
+  assert.deepEqual(board.live.map(match => match.id), ['espn-4-10']);
+  assert.equal(board.live[0].teams[0].score, '245 & 106/3 (42 ov)');
+  assert.equal(board.upcoming[0].scheduledTime, false);
+  assert.equal(board.upcoming[0].id, 'espn-4-14');
+  assert.equal(board.results[0].id, 'espn-4-13');
+});
+
+test('scorecards retain zeroes and skip players with no figures', () => {
+  const cards = normalizeCards({ matchcards: [
+    { headline: 'Bowling', inningsNumber: '1', playerDetails: [{ playerName: 'Bowler', overs: '2.3', maidens: '0', runs: '7', wickets: '1' }] },
+    { headline: 'Batting', inningsNumber: '1', playerDetails: [{ playerName: 'Batter', runs: '0', ballsFaced: '3' }, { playerName: 'Waiting', runs: '' }] }
+  ] });
+  assert.deepEqual(cards.map(card => card.heading), ['Batting', 'Bowling']);
+  assert.deepEqual(cards[0].rows[0].stats, ['0', '3', '', '']);
+  assert.equal(cards[0].rows.length, 1);
+  assert.deepEqual(cards[1].rows[0].stats, ['2.3', '0', '7', '1']);
+});

@@ -8,7 +8,8 @@ import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { innings, score, deliver, bucket, buckets, teams, overs } from './cricket.mjs';
 import { aiEnabled, choose, intent, lines, moderate } from './ai.mjs';
-import { registerActivity, publishActivity } from './activity.mjs';
+import { registerActivity, publishActivity, registerRealActivity, updateRealActivities } from './activity.mjs';
+import { realCricket } from './real-cricket.mjs';
 import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
 
 const hashPassword = promisify(scrypt);
@@ -32,6 +33,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS match_events (id INTEGER PRIMARY KEY, data TEXT);
   CREATE TABLE IF NOT EXISTS ai_jobs (seq INTEGER PRIMARY KEY REFERENCES balls, attempts INTEGER DEFAULT 0, due INTEGER);
   CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user INTEGER REFERENCES users, data TEXT);
+  CREATE TABLE IF NOT EXISTS real_activities (token TEXT PRIMARY KEY, match_id TEXT, registered INTEGER, last TEXT);
   CREATE TABLE IF NOT EXISTS activities (token TEXT PRIMARY KEY, fixture INTEGER);
 `);
 const statement = sql => db.prepare(sql);
@@ -163,6 +165,8 @@ async function commentaryWorker() {
   }));
   processing = false;
 }
+
+const real = realCricket(db);
 
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -306,7 +310,7 @@ function rateByIp(req, attempts, limit, span) {
   if (++entry.count > limit) fail(429, 'Too many requests. Try again shortly.');
 }
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const assets = new Set(['/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
+const assets = new Set(['/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
 const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
@@ -359,7 +363,29 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, { ok: true });
     }
-    if (is('GET', '/api/matches')) return json(res, { matches: [snapshot()] });
+    if (is('GET', '/api/cricket')) {
+      try { return json(res, await real.board()); }
+      catch { fail(503, 'The live cricket feed is temporarily unavailable.'); }
+    }
+    if (is('POST', '/api/cricket/activity')) {
+      const { matchId, token } = await body(req);
+      if (typeof matchId !== 'string' || !/^espn-\d{1,12}-\d{1,12}$/.test(matchId)) fail(400, 'Invalid cricket match.');
+      const fixture = await real.fixture(matchId);
+      if (!fixture) fail(404, 'Match data is unavailable.');
+      return json(res, registerRealActivity(db, token, fixture.match), 202);
+    }
+    const realRoute = route.match(/^\/api\/cricket\/(featured|espn-\d{1,12}-\d{1,12})(\/scorecard)?$/);
+    if (req.method === 'GET' && realRoute) {
+      const fixture = await real.fixture(realRoute[1]);
+      if (!fixture) fail(realRoute[1] === 'featured' ? 503 : 404, 'Match data is unavailable.');
+      if (!realRoute[2]) return json(res, fixture);
+      try { return json(res, { ...fixture, ...await real.scorecard(fixture.match) }); }
+      catch { fail(503, 'The scorecard is temporarily unavailable.'); }
+    }
+    if (is('GET', '/api/matches')) {
+      const live = await real.board().catch(() => null);
+      return json(res, { matches: [snapshot(), ...(live ? [...live.live, ...live.upcoming, ...live.results] : [])] });
+    }
     const routeMatch = route.match(/^\/api\/matches\/([^/]+)\/([^/]+)$/);
     if (routeMatch) {
       if (routeMatch[1] !== 'demo') fail(404, 'Match not found.');
@@ -458,8 +484,8 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    if (req.method === 'GET' && (route === '/' || route === '/mini' || assets.has(route))) {
-      const file = join(root, 'public', assets.has(route) ? route.slice(1) : 'index.html');
+    if (req.method === 'GET' && (route === '/' || route === '/scores-widget' || route === '/demo' || route === '/mini' || assets.has(route))) {
+      const file = join(root, 'public', assets.has(route) ? route.slice(1) : route === '/' || route === '/scores-widget' ? 'matches.html' : 'index.html');
       res.writeHead(200, { 'content-type': types[extname(file)], 'cache-control': 'no-cache' });
       return createReadStream(file).pipe(res);
     }
@@ -588,6 +614,7 @@ setInterval(() => {
     send(socket, frame('', 9));
   }
 }, 20000).unref();
+if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(db, real).catch(console.error), 25000).unref();
 if (process.env.AI_WORKER !== '0') setInterval(() => commentaryWorker().catch(console.error), 850).unref();
 if (process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {

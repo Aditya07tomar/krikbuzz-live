@@ -13,6 +13,7 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -45,12 +46,13 @@ public final class ScoreService extends Service {
     private TextView headline, figures;
     private WebSocket socket;
     private Call request;
-    private JSONObject score;
+    private JSONObject score, real;
+    private String matchId = "featured";
     private int seq, epoch;
     private boolean expanded, live, dragging, active;
     private float startX, startY;
     private int offsetX, offsetY;
-    private String url, last = "";
+    private String url, configuredUrl, last = "";
     private final Runnable reconnect = () -> connect();
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -62,8 +64,13 @@ public final class ScoreService extends Service {
         }
         preferences = getSharedPreferences("score", MODE_PRIVATE);
         String nextUrl = preferences.getString("server", "");
-        if (active && nextUrl.equals(url)) return START_NOT_STICKY;
-        url = nextUrl;
+        if (active && nextUrl.equals(configuredUrl)) return START_NOT_STICKY;
+        configuredUrl = nextUrl;
+        Uri parsed = Uri.parse(nextUrl);
+        String tracking = parsed.getQueryParameter("match");
+        if ("demo".equals(tracking) || "/demo".equals(parsed.getPath())) matchId = "demo";
+        else matchId = tracking != null && tracking.matches("espn-[0-9]+-[0-9]+") ? tracking : "featured";
+        url = parsed.buildUpon().path("").clearQuery().fragment(null).build().toString();
         NotificationManager notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel("score", "Floating score", NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ScoreService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
@@ -78,6 +85,7 @@ public final class ScoreService extends Service {
         active = true;
         seq = 0;
         score = null;
+        real = null;
         connect();
         return START_NOT_STICKY;
     }
@@ -193,7 +201,9 @@ public final class ScoreService extends Service {
         if (panel == null) return;
         headline.setText(score == null ? "Connecting…" : score.optString("team") + " " + score.optInt("runs") + "/" + score.optInt("wickets") +
             " · " + score.optString("overs") + " ov " + (live ? "•" : "◌"));
-        if (score != null) {
+        if (real != null) {
+            renderReal();
+        } else if (score != null) {
             String chase = score.isNull("needed") ? "" : " · Need " + score.optInt("needed") + " from " + score.optInt("ballsLeft");
             var activeBatters = score.optJSONArray("active");
             String batters = activeBatters != null ? activeBatters.optString(0) + " · " + activeBatters.optString(1) : "";
@@ -210,10 +220,13 @@ public final class ScoreService extends Service {
         if (!active) return;
         int connection = ++epoch;
         main.removeCallbacks(reconnect);
-        live = false;
-        draw();
+        if ("demo".equals(matchId)) { live = false; draw(); }
         if (socket != null) socket.cancel();
         if (request != null) request.cancel();
+        if (!"demo".equals(matchId)) {
+            fetchReal(connection);
+            return;
+        }
         if (seq != 0) { stream(connection); return; }
         request = client.newCall(new Request.Builder().url(url + "/api/matches/demo/snapshot").build());
         request.enqueue(new Callback() {
@@ -226,6 +239,45 @@ public final class ScoreService extends Service {
                         if (!active || epoch != connection) return;
                         score = snapshot.optJSONObject("score"); seq = snapshot.optInt("seq");
                         draw(); stream(connection);
+                    });
+                } catch (Exception error) { retry(connection); }
+            }
+        });
+    }
+
+    private void renderReal() {
+        var teams = real.optJSONArray("teams");
+        if (teams == null) return;
+        String summary = "";
+        String firstValid = "";
+        String batting = "";
+        for (int i = 0; i < teams.length(); i++) {
+            JSONObject team = teams.optJSONObject(i);
+            if (team == null) continue;
+            String points = team.optString("score");
+            String compact = team.optString("code") + (points.isEmpty() ? "" : " " + points.split(" \\(", 2)[0]);
+            if (firstValid.isEmpty() || (!points.isEmpty() && !firstValid.contains(" "))) firstValid = compact;
+            if (team.optString("id").equals(real.optString("battingTeamId")) && !points.isEmpty()) batting = compact;
+            summary += team.optString("name") + " " + points + "\n";
+        }
+        headline.setText((batting.isEmpty() ? firstValid : batting) + (live && "live".equals(real.optString("state")) ? " •" : live ? "" : " ◌"));
+        figures.setText(summary + real.optString("detail"));
+    }
+
+    private void fetchReal(int connection) {
+        request = client.newCall(new Request.Builder().url(url + "/api/cricket/" + matchId).build());
+        request.enqueue(new Callback() {
+            public void onFailure(Call call, IOException error) { retry(connection); }
+            public void onResponse(Call call, Response response) {
+                try (response) {
+                    if (!response.isSuccessful() || response.body() == null) { retry(connection); return; }
+                    JSONObject data = new JSONObject(response.body().string());
+                    main.post(() -> {
+                        if (!active || epoch != connection) return;
+                        real = data.optJSONObject("match");
+                        live = !data.optBoolean("stale");
+                        draw();
+                        main.postDelayed(reconnect, 20000);
                     });
                 } catch (Exception error) { retry(connection); }
             }
@@ -264,7 +316,7 @@ public final class ScoreService extends Service {
             live = false;
             draw();
             main.removeCallbacks(reconnect);
-            main.postDelayed(reconnect, 1600);
+            main.postDelayed(reconnect, "demo".equals(matchId) ? 1600 : 8000);
         });
     }
 

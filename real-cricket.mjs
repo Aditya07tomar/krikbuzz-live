@@ -1,0 +1,134 @@
+const BOARD = 'https://site.api.espn.com/apis/personalized/v2/scoreboard/header?sport=cricket&region=in&tz=Asia%2FKolkata';
+const summaries = 'https://site.web.api.espn.com/apis/site/v2/sports/cricket/';
+const group = { in: 'live', pre: 'upcoming', post: 'results' };
+
+export function normalizeBoard(payload) {
+  const cricket = payload.sports?.find(sport => sport.slug === 'cricket' || sport.name?.toLowerCase() === 'cricket') ?? payload.sports?.[0];
+  if (!Array.isArray(cricket?.leagues)) throw new Error('Invalid cricket feed');
+  const fixtures = new Map();
+  for (const league of cricket.leagues) {
+    if (!/^\d+$/.test(league.id)) continue;
+    for (const event of league.events ?? []) {
+      const state = group[event.fullStatus?.type?.state ?? event.status];
+      if (!state || !/^\d+$/.test(event.id) || !Number.isFinite(Date.parse(event.date))) continue;
+      const teams = (event.competitors ?? []).map(team => ({
+        id: String(team.id), name: team.displayName || team.name, code: team.abbreviation || team.name,
+        score: typeof team.score === 'string' ? team.score.trim() : '', winner: team.winner === true
+      })).filter(team => team.name);
+      if (teams.length !== 2) continue;
+      const id = 'espn-' + league.id + '-' + event.id;
+      fixtures.set(id, {
+        id, title: event.name || teams.map(team => team.name).join(' vs '),
+        league: league.name, date: event.date, state, teams, venue: event.location || '',
+        scheduledTime: event.timeValid !== false, matchLabel: event.description || '',
+        detail: event.fullStatus?.longSummary || event.fullStatus?.summary || event.summary || '',
+        battingTeamId: String(event.fullStatus?.battingTeamId ?? '')
+      });
+    }
+  }
+  const date = fixture => Date.parse(fixture.date);
+  const rows = [...fixtures.values()];
+  return {
+    live: rows.filter(row => row.state === 'live').sort((a, b) => Number(b.teams.some(team => team.score)) - Number(a.teams.some(team => team.score)) || date(b) - date(a)),
+    upcoming: rows.filter(row => row.state === 'upcoming').sort((a, b) => date(a) - date(b)),
+    results: rows.filter(row => row.state === 'results').sort((a, b) => date(b) - date(a))
+  };
+}
+
+export function normalizeCards(payload) {
+  if (!Array.isArray(payload.matchcards)) throw new Error('Invalid scorecard feed');
+  return payload.matchcards.filter(card => ['Batting', 'Bowling'].includes(card.headline)).map(card => {
+    const batting = card.headline === 'Batting';
+    const columns = batting ? ['runs', 'ballsFaced', 'fours', 'sixes'] : ['overs', 'maidens', 'runs', 'wickets'];
+    return {
+      innings: Number(card.inningsNumber), heading: card.headline, team: card.teamName,
+      runs: batting ? card.runs : undefined, total: batting ? card.total : undefined, extras: batting ? card.extras : undefined,
+      labels: batting ? ['R', 'B', '4s', '6s'] : ['O', 'M', 'R', 'W'],
+      rows: (card.playerDetails ?? []).filter(player => player.playerName && columns.some(key => player[key] != null && player[key] !== '')).map(player => ({
+        name: player.playerName, dismissal: batting ? player.dismissal : undefined,
+        stats: columns.map(key => player[key] == null ? '' : String(player[key]))
+      }))
+    };
+  }).sort((a, b) => a.innings - b.innings || (a.heading === 'Batting' ? -1 : 1));
+}
+
+async function loadJSON(url) {
+  const response = await fetch(url, {
+    headers: { accept: 'application/json' }, signal: AbortSignal.timeout(6500), redirect: 'error'
+  });
+  if (!response.ok) throw new Error('Score provider returned HTTP ' + response.status);
+  return response.json();
+}
+
+export function realCricket(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cricket_cache (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
+    CREATE TABLE IF NOT EXISTS cricket_fixtures (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
+  `);
+  const read = db.prepare('SELECT value,at FROM cricket_cache WHERE id=?');
+  const write = db.prepare('INSERT OR REPLACE INTO cricket_cache VALUES (?,?,?)');
+  const readMatch = db.prepare('SELECT value,at FROM cricket_fixtures WHERE id=?');
+  const writeMatch = db.prepare('INSERT OR REPLACE INTO cricket_fixtures VALUES (?,?,?)');
+  const inflight = new Map();
+  const failures = new Map();
+
+  function cached(id, ttl, fetchValue) {
+    const row = read.get(id);
+    const result = (stale = false) => ({ value: JSON.parse(row.value), at: row.at, stale });
+    const now = Date.now();
+    if (row && now - row.at < ttl) return Promise.resolve(result());
+    if (inflight.has(id)) return inflight.get(id);
+    if ((failures.get(id) ?? 0) > now) {
+      return row ? Promise.resolve(result(true)) : Promise.reject(new Error('Score feed is temporarily unavailable'));
+    }
+    const task = Promise.resolve().then(fetchValue).then(value => {
+      const at = Date.now();
+      write.run(id, JSON.stringify(value), at);
+      failures.delete(id);
+      return { value, at, stale: false };
+    }).catch(error => {
+      failures.set(id, Date.now() + 15000);
+      if (row) return result(true);
+      throw error;
+    }).finally(() => inflight.delete(id));
+    inflight.set(id, task);
+    return task;
+  }
+
+  async function board() {
+    const data = await cached('board', 20000, async () => {
+      const board = normalizeBoard(await loadJSON(BOARD));
+      const at = Date.now();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const item of [...board.live, ...board.upcoming, ...board.results]) writeMatch.run(item.id, JSON.stringify(item), at);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return board;
+    });
+    return { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
+  }
+
+  async function fixture(id) {
+    const data = await board().catch(() => null);
+    if (id === 'featured') {
+      const match = data?.live[0] ?? data?.upcoming[0] ?? data?.results[0];
+      return match ? { match, at: data.at, stale: data.stale } : null;
+    }
+    const current = data && [...data.live, ...data.upcoming, ...data.results].find(match => match.id === id);
+    if (current) return { match: current, at: data.at, stale: data.stale };
+    const stored = readMatch.get(id);
+    return stored ? { match: JSON.parse(stored.value), at: stored.at, stale: true } : null;
+  }
+
+  async function scorecard(match) {
+    const [, league, event] = match.id.split('-');
+    const uri = summaries + league + '/summary?contentorigin=espn&event=' + event + '&lang=en&region=in';
+    const data = await cached(match.id, match.state === 'live' ? 20000 : 90000, async () => normalizeCards(await loadJSON(uri)));
+    return { cards: data.value, cardAt: data.at, cardStale: data.stale };
+  }
+  return { board, fixture, scorecard };
+}

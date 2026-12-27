@@ -12,7 +12,7 @@ struct ScoreWidget: Widget {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(context.state.team + "  " + context.state.score).font(.title2.bold()).monospacedDigit().foregroundStyle(lime)
-                    Text(context.isStale ? "Last saved score · " + context.state.overs + " ov" : context.state.summary).font(.footnote)
+                    Text(context.isStale ? "Last saved · " + context.state.summary : context.state.summary).font(.footnote)
                 }
                 Spacer()
                 Text(Date(timeIntervalSince1970: TimeInterval(context.state.updated)), style: .time).font(.caption).foregroundStyle(.secondary)
@@ -29,7 +29,7 @@ struct ScoreWidget: Widget {
             } compactTrailing: {
                 Text(context.state.score).monospacedDigit().font(.caption.bold())
             } minimal: {
-                Text("\(context.state.runs)").monospacedDigit().foregroundStyle(lime)
+                Text(context.state.displayScore?.split(separator: "/").first.map(String.init) ?? "\(context.state.runs)").monospacedDigit().foregroundStyle(lime)
             }.widgetURL(context.attributes.matchURL)
         }
     }

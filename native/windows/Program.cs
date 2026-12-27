@@ -14,12 +14,17 @@ static class Program
     static void Main(string[] args)
     {
         var url = args.FirstOrDefault() ?? Environment.GetEnvironmentVariable("KRIKBUZZ_URL") ?? "http://127.0.0.1:3000";
-        if (!Uri.TryCreate(url.TrimEnd('/') + "/", UriKind.Absolute, out var server) || server.Scheme is not ("http" or "https"))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var server) || server.Scheme is not ("http" or "https"))
         {
             MessageBox.Show("Set KRIKBUZZ_URL to the match server URL.");
             return;
         }
-        new Application().Run(new ScoreWindow(server));
+        var query = server.Query.TrimStart('?').Split('&');
+        var selected = query.FirstOrDefault(item => item.StartsWith("match="))?[6..];
+        var match = selected == "demo" || server.AbsolutePath == "/demo" ? "demo" :
+            System.Text.RegularExpressions.Regex.IsMatch(selected ?? "", @"^espn-[0-9]+-[0-9]+$") ? selected! : "featured";
+        var origin = new UriBuilder(server) { Path = "/", Query = "", Fragment = "" }.Uri;
+        new Application().Run(new ScoreWindow(origin, match));
     }
 }
 
@@ -28,6 +33,7 @@ sealed class ScoreWindow : Window
     readonly CancellationTokenSource lifetime = new();
     readonly HttpClient http = new();
     readonly Uri server;
+    readonly string match;
     readonly Border background = new() { BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Color.FromRgb(99, 121, 88)), CornerRadius = new CornerRadius(12), Padding = new Thickness(11) };
     readonly Button title = new() { Content = "Connecting…", FontFamily = new FontFamily("Consolas"), FontSize = 15, Padding = new Thickness(5), Background = Brushes.Transparent, Foreground = new SolidColorBrush(Color.FromRgb(202, 250, 114)), BorderThickness = new Thickness(0) };
     readonly TextBlock details = new() { Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap };
@@ -39,9 +45,10 @@ sealed class ScoreWindow : Window
     string recent = "";
     bool live;
 
-    public ScoreWindow(Uri server)
+    public ScoreWindow(Uri server, string match)
     {
         this.server = server;
+        this.match = match;
         Title = "Krikbuzz Score";
         Width = 250;
         SizeToContent = SizeToContent.Height;
@@ -115,16 +122,40 @@ sealed class ScoreWindow : Window
     {
         while (!lifetime.IsCancellationRequested)
         {
-            try { await Connect(lifetime.Token); }
+            try
+            {
+                if (match == "demo") await Connect(lifetime.Token);
+                else await FollowReal(lifetime.Token);
+            }
             catch (Exception error) when (error is HttpRequestException or WebSocketException or IOException or JsonException or OperationCanceledException)
             {
                 if (lifetime.IsCancellationRequested) break;
                 live = false;
-                Draw();
+                if (match == "demo") Draw();
+                else if (title.Content is string value && !value.EndsWith("◌")) title.Content = value.TrimEnd(' ', '•') + " ◌";
                 try { await Task.Delay(1500, lifetime.Token); }
                 catch (OperationCanceledException) { break; }
             }
         }
+    }
+
+    async Task FollowReal(CancellationToken ct)
+    {
+        using var json = JsonDocument.Parse(await http.GetStringAsync(new Uri(server, $"api/cricket/{match}"), ct));
+        var root = json.RootElement;
+        var fixture = root.GetProperty("match");
+        var teams = fixture.GetProperty("teams").EnumerateArray().ToArray();
+        if (teams.Length == 0) throw new IOException("No teams in cricket feed");
+        var batting = fixture.GetProperty("battingTeamId").GetString();
+        string Score(JsonElement team) => team.GetProperty("score").GetString() ?? "";
+        var lead = teams.FirstOrDefault(team => team.GetProperty("id").GetString() == batting && Score(team).Length > 0);
+        if (lead.ValueKind == JsonValueKind.Undefined) lead = teams.FirstOrDefault(team => Score(team).Length > 0);
+        if (lead.ValueKind == JsonValueKind.Undefined) lead = teams[0];
+        var indicator = root.GetProperty("stale").GetBoolean() ? " ◌" : fixture.GetProperty("state").GetString() == "live" ? " •" : "";
+        title.Content = $"{lead.GetProperty("code")} {Score(lead).Split(" (")[0]}{indicator}";
+        details.Text = string.Join("\n", teams.Select(team => $"{team.GetProperty("name")} {Score(team)}")) +
+            "\n" + fixture.GetProperty("detail").GetString();
+        await Task.Delay(20000, ct);
     }
 
     async Task Connect(CancellationToken ct)

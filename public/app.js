@@ -163,7 +163,7 @@ function widget() {
     '<div class="team">' + flags[s.team] + ' ' + names[s.team] + '</div><strong class="score-number mono">' + scoreText(s) + '</strong><p class="small">' + e(s.overs) + ' ov · RR ' + fmtRate(s.runRate) + '</p>' +
     (chase(s) ? '<p>' + e(chase(s)) + '</p>' : '') + '<div class="chips">' + (s.recent ?? []).slice(-6).map(b => chip(b)).join('') + '</div>' + activePlayers(s) +
     (pinned ? '<div class="row"><p class="small">Pinned · ' + e(pinned) + ' ' + (batting ? batting.runs + ' (' + batting.balls + ')' : bowling ? bowling.wickets + '/' + bowling.runs : '') + '</p><button class="link-button" data-action="unplayer">Clear</button></div>' : '') +
-    '<div class="row">' + (mini ? '<a class="link-button" href="/" target="_blank" rel="noopener">Match centre ↗</a>' : scorecardLink() + '<button class="link-button" data-action="popout">Pop out ↗</button>') + '</div>' +
+    '<div class="row">' + (mini ? '<a class="link-button" href="/demo" target="_blank" rel="noopener">Match centre ↗</a>' : scorecardLink() + '<button class="link-button" data-action="popout">Pop out ↗</button>') + '</div>' +
     (settings ? '<div class="float-settings"><label>Style <select data-pref="style">' + ['solid','glass','contrast'].map(k => '<option value="' + k + '"' + (prefs.style === k ? ' selected' : '') + '>' + ({ solid: 'Solid', glass: 'Glass', contrast: 'High contrast' }[k]) + '</option>').join('') +
       '</select></label><label>Background opacity <input data-pref="alpha" type="range" min="50" max="100" value="' + prefs.alpha + '"></label>' +
       '<label>Size <select data-pref="size"><option value="small">Compact</option><option value="wide"' + (prefs.size === 'wide' ? ' selected' : '') + '>Wide</option></select></label>' +
@@ -271,7 +271,7 @@ function connect() {
 }
 
 function setView(next) {
-  if (mini) { open('/', '_blank', 'noopener'); return; }
+  if (mini) { open('/demo', '_blank', 'noopener'); return; }
   view = next;
   document.querySelectorAll('.nav-item[data-view]').forEach(btn => btn.dataset.view === view ? btn.setAttribute('aria-current', 'page') : btn.removeAttribute('aria-current'));
   renderContent();

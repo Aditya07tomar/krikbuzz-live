@@ -23,6 +23,18 @@ struct FollowView: View {
         }
         let score: Score
     }
+    struct RealScore: Decodable {
+        struct Match: Decodable {
+            struct Team: Decodable { let id: String; let code: String; let score: String }
+            let id: String
+            let state: String
+            let battingTeamId: String
+            let teams: [Team]
+        }
+        let match: Match
+        let at: Int
+        let stale: Bool
+    }
     struct Registration: Decodable { let pushConfigured: Bool }
 
     var body: some View {
@@ -67,12 +79,42 @@ struct FollowView: View {
         working = true
         defer { working = false }
         do {
-            let (data, response) = try await URLSession.shared.data(from: base.appendingPathComponent("api/matches/demo/snapshot"))
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let score = try JSONDecoder().decode(Snapshot.self, from: data).score
-            let state = MatchActivity.ContentState(team: score.team, runs: score.runs, wickets: score.wickets, overs: score.overs,
-                needed: score.needed, ballsLeft: score.ballsLeft, updated: Int(Date().timeIntervalSince1970), result: nil)
-            let current = try Activity.request(attributes: MatchActivity(fixture: score.fixture, matchURL: base),
+            var origin = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+            let selected = origin.queryItems?.first(where: { $0.name == "match" })?.value ?? "featured"
+            let isDemo = origin.path == "/demo" || selected == "demo"
+            origin.path = ""
+            origin.query = nil
+            origin.fragment = nil
+            let endpoint = origin.url!
+            let attributes: MatchActivity
+            let state: MatchActivity.ContentState
+            if isDemo {
+                let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/matches/demo/snapshot"))
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let score = try JSONDecoder().decode(Snapshot.self, from: data).score
+                state = MatchActivity.ContentState(team: score.team, runs: score.runs, wickets: score.wickets, overs: score.overs,
+                    needed: score.needed, ballsLeft: score.ballsLeft, updated: Int(Date().timeIntervalSince1970), result: nil)
+                attributes = MatchActivity(fixture: score.fixture, matchURL: endpoint.appendingPathComponent("demo"))
+            } else {
+                let target = selected.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) == nil ? "featured" : selected
+                let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/cricket/" + target))
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let real = try JSONDecoder().decode(RealScore.self, from: data)
+                let match = real.match
+                guard !real.stale, match.state == "live",
+                      let team = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty }) ??
+                      match.teams.first(where: { !$0.score.isEmpty }) ?? match.teams.first else {
+                    details = "Choose a match that is live."
+                    return
+                }
+                let short = team.score.components(separatedBy: " (").first ?? team.score
+                let note = match.teams.map { $0.code + ($0.score.isEmpty ? "" : " " + ($0.score.components(separatedBy: " (").first ?? $0.score)) }.joined(separator: " · ")
+                state = MatchActivity.ContentState(team: team.code, runs: 0, wickets: 0, overs: "", needed: nil,
+                    ballsLeft: 0, updated: real.at / 1000, result: nil, displayScore: short.isEmpty ? "–" : short, matchNote: note)
+                origin.queryItems = [URLQueryItem(name: "match", value: match.id)]
+                attributes = MatchActivity(fixture: 0, matchURL: origin.url!, realMatchId: match.id)
+            }
+            let current = try Activity.request(attributes: attributes,
                 content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(90)), pushType: .token)
             activity = current
             details = "Starting Live Activity…"
@@ -109,13 +151,18 @@ struct FollowView: View {
 
     @MainActor private func register(_ token: Data, for activity: Activity<MatchActivity>) async {
         do {
-            var req = URLRequest(url: activity.attributes.matchURL.appendingPathComponent("api/matches/demo/activity"))
+            var origin = URLComponents(url: activity.attributes.matchURL, resolvingAgainstBaseURL: false)!
+            origin.path = ""
+            origin.query = nil
+            let attributes = activity.attributes
+            let path = attributes.realMatchId == nil ? "api/matches/demo/activity" : "api/cricket/activity"
+            var req = URLRequest(url: origin.url!.appendingPathComponent(path))
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: [
-                "fixture": activity.attributes.fixture,
-                "token": token.map { String(format: "%02x", $0) }.joined()
-            ])
+            var payload: [String: Any] = ["token": token.map { String(format: "%02x", $0) }.joined()]
+            if let match = attributes.realMatchId { payload["matchId"] = match }
+            else { payload["fixture"] = attributes.fixture }
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await URLSession.shared.data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 202 else { throw URLError(.badServerResponse) }
             let registration = try JSONDecoder().decode(Registration.self, from: data)

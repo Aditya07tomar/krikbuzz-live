@@ -7,7 +7,7 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
-    "test": "node --test test/cricket.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "test:contract": "node test/contract.mjs",
     "test:hubs": "node test/hubs.mjs"
   },
