@@ -14,6 +14,7 @@ import { registerActivity, publishActivity, registerRealActivity, updateRealActi
 import { authorizedRoanuz, matchMap, readRoanuzBody, roanuzFeed } from './roanuz.mjs';
 import { realFan } from './real-fan.mjs';
 import { realCricket } from './real-cricket.mjs';
+import { cricbuzzFeed } from './cricbuzz.mjs';
 import { matchId as matchIdSchema, productionSettings, realWebSocket, validFields } from './protocol.mts';
 import { checkPasswordBreach, createAuth, verificationMailer } from './auth.mjs';
 import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
@@ -204,6 +205,7 @@ async function commentaryWorker() {
 
 const roanuzKey = process.env.ROANUZ_API_KEY;
 const provider = roanuzKey ? roanuzFeed(storage, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
+const direct = !demoEnabled && process.env.CRICBUZZ_DIRECT !== '0' ? cricbuzzFeed() : null;
 let nextBoardWarm = 0;
 if (provider) await provider.ready;
 const real = realCricket(storage, provider, current => {
@@ -211,7 +213,7 @@ const real = realCricket(storage, provider, current => {
   nextBoardWarm = Date.now() + 7500;
   void Promise.allSettled(current.live.filter(match => match.state === 'live' && match.scoreSource !== 'Roanuz').slice(0, 3)
     .map(match => fan.availability(match.id)));
-}, cache);
+}, cache, direct);
 await real.ready;
 const fan = realFan(storage, real, { cache, onWicket: (match, ball) => {
   pushWicket(storage, { match, seq: ball.seq, wicket: true, commentary: ball.dismissed + ' is out.',

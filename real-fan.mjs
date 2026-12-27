@@ -167,7 +167,7 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
   }
   async function inningsHighlights(id, match) {
     const finished = (await currentBall(id))?.innings ?? 0;
-    const condition = match.state === 'results' ? finished : finished - 1;
+    const condition = match.state === 'results' && !match.replayPending ? finished : finished - 1;
     if (condition < 1) return;
     const list = await prepare('SELECT DISTINCT innings FROM fan_balls WHERE match=? AND innings<=? ORDER BY innings').all(id, condition);
     for (const { innings } of list) {
@@ -250,7 +250,9 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
           await settle(id, keys.values());
           const latest = await currentBall(id);
           if (latest) await prepare('UPDATE fan_predictions SET void=1 WHERE match=? AND innings<? AND points IS NULL').run(id, latest.innings);
-          if (match.state === 'results') await prepare('UPDATE fan_predictions SET void=1 WHERE match=? AND points IS NULL').run(id);
+          if (match.state === 'results' && !match.replayPending) {
+            await prepare('UPDATE fan_predictions SET void=1 WHERE match=? AND points IS NULL').run(id);
+          }
         });
         await inningsHighlights(id, match);
         if (changes.length) {
@@ -268,7 +270,7 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
         state.page = first.pages;
         state.loaded = true;
         state.covered = Boolean(await currentBall(id));
-        state.due = Date.now() + (match.state === 'live' ? 2400 : match.state === 'results' ? 60000 : 8000);
+        state.due = Date.now() + (match.state === 'live' || match.replayPending ? 2400 : match.state === 'results' ? 60000 : 8000);
         return state.covered;
       } catch (error) {
         console.error('Real deliveries', id, error.message);

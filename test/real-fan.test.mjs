@@ -31,6 +31,12 @@ test('real replay orders provider deliveries, locks on a wide and settles the ov
   await crm.availability(id);
   await assert.rejects(() => crm.predict(match, { id: 2 }, { innings: 1, over: 2, bucket: '11+' }), { status: 409 });
   clock.mock.mockImplementation(() => 9900000010000);
+  match.state = 'results';
+  match.replayPending = true;
+  await crm.availability(id);
+  assert.equal(Number((await crm.state(match, { id: 1 })).predictions[0].void), 0);
+  clock.mock.mockImplementation(() => 9900000020000);
+  match.replayPending = false;
   records = [...records, delivery(2,6,28)];
   await crm.availability(id);
   assert.equal((await crm.leaderboard(id))[0].points, 10);

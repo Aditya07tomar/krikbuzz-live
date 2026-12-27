@@ -201,6 +201,20 @@ export function applyMatchScore(match, patch) {
     innings: patch.innings || match.innings, detail: patch.detail || match.detail };
 }
 
+export function applyDirectScore(match, patch) {
+  if (!patch || match.scoreSource === 'Roanuz') return match;
+  const current = patch.battingTeamId && patch.balls >= 0 || patch.state === 'results' ?
+    applyMatchScore(match, patch) : match;
+  if (current === match) return !match.toss && patch.toss ? { ...match, toss: patch.toss } : match;
+  return {
+    ...current,
+    teams: current.teams.map(team => patch.winnerId ? { ...team, winner: team.id === patch.winnerId } : team),
+    replayPending: current.state === 'results' && match.state !== 'results',
+    scoreSource: 'Cricbuzz', scoreAt: patch.scoreAt,
+    runRate: patch.runRate, requiredRate: patch.requiredRate
+  };
+}
+
 export function normalizeCards(payload) {
   if (!Array.isArray(payload.matchcards)) throw new Error('Invalid scorecard feed');
   const innings = (payload.header?.competitions?.[0]?.competitors ?? []).flatMap(team => team.linescores ?? []);
@@ -243,7 +257,7 @@ async function loadJSON(url, withCache = false) {
   return { data, cacheMs: Math.max(0, (Number(maxAge ?? 0) - age) * 1000) };
 }
 
-export function realCricket(database, pushFeed, onBoard, shared) {
+export function realCricket(database, pushFeed, onBoard, shared, direct) {
   const db = asStore(database);
   const ready = db.exec(`
     CREATE TABLE IF NOT EXISTS cricket_cache (id TEXT PRIMARY KEY, value TEXT, at BIGINT);
@@ -301,15 +315,19 @@ export function realCricket(database, pushFeed, onBoard, shared) {
     return task;
   }
 
-  async function withLiveScores(base) {
+  async function withLiveScores(base, refreshDirect = false) {
     const overlay = async match => {
       const push = pushFeed ? await pushFeed.overlay(match) : match;
       const quick = matches.get(match.id);
-      const current = quick && quick.expires > Date.now() ? applyMatchScore(push, quick.score) : push;
+      const primary = quick && quick.expires > Date.now() ? applyMatchScore(push, quick.score) : push;
+      const patch = primary.scoreSource !== 'Roanuz' ? await direct?.score(primary, refreshDirect) : null;
+      const current = applyDirectScore(primary, patch);
       if (current.state !== 'live' || current.recentBalls?.length) return current;
       const cache = (await liveBalls.all(current.id)).reverse().map(row => JSON.parse(row.data));
       const ball = cache.at(-1);
       if (!ball || (current.innings && current.innings !== ball.innings)) return current;
+      if (current.scoreSource === 'Cricbuzz' &&
+          (ball.legalBalls !== patch.balls || ball.total !== patch.total || ball.wickets !== patch.wickets)) return current;
       return { ...current, recentBalls: cache.map(({ event, position }) => ({ event, position })),
         runRate: ball.rate, requiredRate: ball.target && ball.ballsLeft > 0 && ball.total != null ?
           Math.max(0, ball.target - ball.total) * 6 / ball.ballsLeft : null };
@@ -341,7 +359,7 @@ export function realCricket(database, pushFeed, onBoard, shared) {
       return board;
     });
     lastBoard = { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
-    return withLiveScores(lastBoard);
+    return withLiveScores(lastBoard, true);
   }
 
   async function fixture(id) {
@@ -355,7 +373,8 @@ export function realCricket(database, pushFeed, onBoard, shared) {
     const stored = await readMatch.get(id);
     if (!stored) return null;
     const match = JSON.parse(stored.value);
-    return { match: pushFeed ? await pushFeed.overlay(match) : match, at: stored.at, stale: true };
+    const primary = pushFeed ? await pushFeed.overlay(match) : match;
+    return { match: applyDirectScore(primary, await direct?.score(primary)), at: stored.at, stale: true };
   }
 
   function summaryURI(matchId) {
@@ -370,6 +389,7 @@ export function realCricket(database, pushFeed, onBoard, shared) {
     const live = [...(lastBoard?.live ?? []), ...(lastBoard?.upcoming ?? [])].find(match => match.id === matchId &&
       (liveGroup(match) || Date.parse(match.date) - Date.now() < 45 * 60000));
     if (live && (await pushFeed?.overlay(live))?.scoreSource !== 'Roanuz') {
+      void direct?.score(live).then(pushed).catch(() => {});
       try {
         const { data, cacheMs } = await loadJSON(summaryURI(matchId), true);
         entry.score = normalizeMatchScore(data);
@@ -429,15 +449,17 @@ export function realCricket(database, pushFeed, onBoard, shared) {
     if (polling || !watchers.size) return;
     polling = true;
     const started = Date.now();
+    let busy = Boolean(lastBoard?.live.length);
     try {
       const current = await board(lastSignature !== undefined);
+      busy = current.live.length > 0 || current.upcoming.some(match => Math.abs(Date.parse(match.date) - Date.now()) < 15 * 60_000);
       emit(current);
       onBoard?.(current);
     } catch {
       for (const watcher of watchers) watcher('unavailable', {});
     } finally {
       polling = false;
-      const interval = lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS;
+      const interval = busy ? LIVE_POLL_MS : 20000;
       if (watchers.size) timer = setTimeout(poll, Math.max(0, interval - (Date.now() - started)));
     }
   }

@@ -4,7 +4,7 @@
 flowchart LR
   Browser -->|HTTP, WSS and SSE| API[Node match service]
   Native[Native mini score and Live Activity] --> API
-  API --> Providers[ESPN polling and optional Roanuz push]
+  API --> Providers[ESPN deliveries, Cricbuzz scores and optional Roanuz push]
   API --> DB[(PostgreSQL in cloud, SQLite locally)]
   API --> Redis[(Redis cache and rate limits)]
   API --> Model[Optional Gemini]
@@ -26,6 +26,7 @@ flowchart LR
 ## Design trade-offs
 
 - Provider polling sets the upstream freshness ceiling. Serialized ingestion and event-driven fan-out keep the delivery-to-client path separate. The 50-client test measures local fan-out after the delivery exists.
+- The Cricbuzz board supplement verifies fixture teams and start time and rejects an older score. Predictions settle from the ESPN delivery log even when the supplemental result arrives first.
 - Wides and no-balls use provider event IDs and do not advance legal overs. The score, crease stats and commentary share a sequenced snapshot.
 - Gemini selects server-computed fact IDs. Missing model access uses deterministic cricket facts. No model output can introduce a new match statistic.
 - At 100,000 fans, connections, backpressure and egress exhaust the single public hub first. The next iteration would separate a single ingestion worker from horizontally scaled hubs and use shared delivery events with replay backed by PostgreSQL.
