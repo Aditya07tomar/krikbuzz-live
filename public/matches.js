@@ -305,7 +305,7 @@ refresh();
 startStream();
 setInterval(() => {
   if (!streaming) refresh();
-}, 5000);
+}, 3000);
 setInterval(refreshScorecard, 15000);
 window.addEventListener('online', refresh);
 window.addEventListener('pagehide', () => { scoreStream?.close(); scoreStream = null; streaming = false; });

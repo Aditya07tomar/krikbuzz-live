@@ -228,7 +228,7 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
         real = try JSONDecoder().decode(RealFixture.self, from: data)
         connected = true
         redraw()
-        try await Task.sleep(for: .seconds(5))
+        try await Task.sleep(for: .seconds(3))
     }
     func stream(_ base: URL) async throws {
         if seq == 0 {

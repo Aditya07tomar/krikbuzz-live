@@ -4,8 +4,11 @@ const group = { in: 'live', pre: 'upcoming', post: 'results' };
 const featuredLeague = /\b(?:indian premier league|women.s premier league|big bash|the hundred|pakistan super league|caribbean premier league|sa20|ilt20|major league cricket)\b/i;
 const worldEvent = /\b(?:world cup|world test championship|champions trophy|asia cup)\b/i;
 const development = /\b(?:under[- ]?19|u[- ]?19|under[- ]?23|u[- ]?23|emerging|development)\b/i;
-const parsedInterval = Number(process.env.CRICKET_POLL_MS || 5000);
-export const LIVE_POLL_MS = Number.isFinite(parsedInterval) ? Math.min(60000, Math.max(3000, parsedInterval)) : 5000;
+const MIN_LIVE_POLL_MS = 3000;
+const parsedInterval = Number(process.env.CRICKET_POLL_MS || MIN_LIVE_POLL_MS);
+export const LIVE_POLL_MS = Number.isFinite(parsedInterval)
+  ? Math.min(60000, Math.max(MIN_LIVE_POLL_MS, parsedInterval))
+  : MIN_LIVE_POLL_MS;
 
 function priority(league, event, teams) {
   const junior = development.test(league);
