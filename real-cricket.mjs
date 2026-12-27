@@ -83,7 +83,7 @@ async function loadJSON(url) {
   return response.json();
 }
 
-export function realCricket(db) {
+export function realCricket(db, pushFeed) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS cricket_cache (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS cricket_fixtures (id TEXT PRIMARY KEY, value TEXT, at INTEGER);
@@ -123,6 +123,13 @@ export function realCricket(db) {
     return task;
   }
 
+  function withPush(base) {
+    if (!pushFeed) return base;
+    return { ...base, live: base.live.map(match => pushFeed.overlay(match)),
+      upcoming: base.upcoming.map(match => pushFeed.overlay(match)),
+      results: base.results.map(match => pushFeed.overlay(match)) };
+  }
+
   async function board(force = false) {
     const ttl = lastBoard?.live.length === 0 ? 20000 : LIVE_POLL_MS;
     const data = await cached('board:ranked', force ? 0 : ttl, async () => {
@@ -139,7 +146,7 @@ export function realCricket(db) {
       return board;
     });
     lastBoard = { ...data.value, at: data.at, stale: data.stale, source: 'ESPN' };
-    return lastBoard;
+    return withPush(lastBoard);
   }
 
   async function fixture(id) {
@@ -151,7 +158,9 @@ export function realCricket(db) {
     const current = data && [...data.live, ...data.upcoming, ...data.results].find(match => match.id === id);
     if (current) return { match: current, at: data.at, stale: data.stale };
     const stored = readMatch.get(id);
-    return stored ? { match: JSON.parse(stored.value), at: stored.at, stale: true } : null;
+    if (!stored) return null;
+    const match = JSON.parse(stored.value);
+    return { match: pushFeed ? pushFeed.overlay(match) : match, at: stored.at, stale: true };
   }
 
   async function scorecard(match) {
@@ -160,16 +169,22 @@ export function realCricket(db) {
     const data = await cached(match.id, match.state === 'live' ? 20000 : 90000, async () => normalizeCards(await loadJSON(uri)));
     return { cards: data.value, cardAt: data.at, cardStale: data.stale };
   }
+  function emit(current) {
+    const signature = JSON.stringify([current.stale, current.live, current.upcoming, current.results]);
+    const change = signature !== lastSignature;
+    lastSignature = signature;
+    for (const watcher of watchers) watcher(change ? 'scores' : 'freshness', change ? current : { at: current.at });
+  }
+  function pushed() {
+    if (lastBoard && watchers.size) emit(withPush(lastBoard));
+  }
   async function poll() {
     if (polling || !watchers.size) return;
     polling = true;
     const started = Date.now();
     try {
       const current = await board(lastSignature !== undefined);
-      const signature = JSON.stringify([current.stale, current.live, current.upcoming, current.results]);
-      const change = signature !== lastSignature;
-      lastSignature = signature;
-      for (const watcher of watchers) watcher(change ? 'scores' : 'freshness', change ? current : { at: current.at });
+      emit(current);
     } catch {
       for (const watcher of watchers) watcher('unavailable', {});
     } finally {
@@ -180,7 +195,7 @@ export function realCricket(db) {
   }
   function watch(send) {
     watchers.add(send);
-    if (lastBoard) send('scores', lastBoard);
+    if (lastBoard) send('scores', withPush(lastBoard));
     if (!timer && !polling) poll();
     return () => {
       watchers.delete(send);
@@ -191,5 +206,5 @@ export function realCricket(db) {
     };
   }
 
-  return { board, fixture, scorecard, watch };
+  return { board, fixture, scorecard, watch, pushed };
 }

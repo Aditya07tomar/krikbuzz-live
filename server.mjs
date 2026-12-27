@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { innings, score, deliver, bucket, buckets, teams, overs } from './cricket.mjs';
 import { aiEnabled, choose, intent, lines, moderate } from './ai.mjs';
 import { registerActivity, publishActivity, registerRealActivity, updateRealActivities } from './activity.mjs';
+import { authorizedRoanuz, matchMap, readRoanuzBody, roanuzFeed } from './roanuz.mjs';
 import { realCricket } from './real-cricket.mjs';
 import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
 
@@ -166,7 +167,9 @@ async function commentaryWorker() {
   processing = false;
 }
 
-const real = realCricket(db);
+const roanuzKey = process.env.ROANUZ_API_KEY;
+const provider = roanuzKey ? roanuzFeed(db, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
+const real = realCricket(db, provider);
 
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -362,6 +365,14 @@ const server = http.createServer(async (req, res) => {
         statement('INSERT OR REPLACE INTO push_subscriptions VALUES (?,?,?)').run(subscription.endpoint, user.id, JSON.stringify(subscription));
       }
       return json(res, { ok: true });
+    }
+    if (is('POST', '/api/providers/roanuz/push')) {
+      if (!provider) fail(404, 'Provider push is disabled.');
+      if (!authorizedRoanuz(req.headers['rs-api-key'], roanuzKey)) fail(401, 'Invalid provider key.');
+      const receivedAt = Date.now();
+      const updated = provider.ingest(await readRoanuzBody(req), receivedAt);
+      if (updated) real.pushed();
+      return json(res, { status: true });
     }
     if (is('GET', '/api/cricket/stream')) {
       res.writeHead(200, {

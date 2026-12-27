@@ -9,7 +9,8 @@
     "start": "node --env-file-if-exists=.env server.mjs",
     "test": "node --test test/*.test.mjs",
     "test:contract": "node test/contract.mjs",
-    "test:hubs": "node test/hubs.mjs"
+    "test:hubs": "node test/hubs.mjs",
+    "test:roanuz": "node test/roanuz-contract.mjs"
   },
   "optionalDependencies": {
     "web-push": "3.6.7",

@@ -22,6 +22,17 @@ The match board and batting and bowling scorecards use public ESPN score data. T
 
 Companions follow a real featured match by default. Copy a match page URL with `?match=espn-…` to follow that specific fixture. Use the server's `/demo` URL to follow the simulator. On iPhone, a Live Activity requires a match in progress and APNs configuration.
 
+### Licensed Roanuz push feed
+
+Krikbuzz can accept Roanuz match snapshots and individual deliveries. Each authenticated update is stored and published to open match boards immediately. ESPN provides the schedule, detailed player scorecards, and the score fallback. The Roanuz overlay applies only to mapped fixtures.
+
+1. Put the Roanuz project API key in the server secret `ROANUZ_API_KEY`. Set `ROANUZ_MATCH_MAP` to a JSON object mapping each Roanuz match key to its Krikbuzz fixture ID, taken from the `match` parameter in the Krikbuzz match URL. Verify that both refer to the same fixture.
+2. In the Roanuz console, set the webhook URL to `https://your-match-host/api/providers/roanuz/push`. The webhook authenticates the provider's `rs-api-key` header. Configure a public HTTPS host for this callback.
+3. Subscribe the mapped fixtures to both Match and Ball-by-Ball Detail pushes in the Roanuz console or, with a project key and access token in your environment, run `node --env-file-if-exists=.env scripts/subscribe-roanuz.mjs`.
+4. During a live fixture, compare provider timestamps, server receipt, and browser receipt. The server removes the polling wait after the push arrives. Time from a delivery on the field to a provider event depends on the provider, fixture, and coverage.
+
+Use [Roanuz Match Push](https://www.cricketapi.com/v5/pages/match-webhook) and [Ball-by-Ball Detail Push](https://www.cricketapi.com/v5/pages/ball-by-ball-detail-push-webhook) for endpoint and plan access details.
+
 ## Score companions
 
 | Platform | Build and run |
@@ -38,6 +49,7 @@ The Mac, Android, and Windows clients refresh real scores independently of the b
 ~~~sh
 node --test test/*.test.mjs
 node test/contract.mjs
+node test/roanuz-contract.mjs
 node test/hubs.mjs
 ~~~
 

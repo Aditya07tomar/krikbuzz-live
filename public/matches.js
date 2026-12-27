@@ -43,7 +43,10 @@ async function get(path) {
   return { ...data, stale: data.stale || result.headers.get('x-krikbuzz-offline') === '1' };
 }
 function stateLabel(match, stale) {
-  if (match.state === 'live') return '<span class="live-pill ' + (stale ? 'offline' : '') + '"><i></i>' + (stale ? 'Last known' : 'Live') + '</span>';
+  if (match.state === 'live') {
+    const saved = stale && match.scoreSource !== 'Roanuz';
+    return '<span class="live-pill ' + (saved ? 'offline' : '') + '"><i></i>' + (saved ? 'Last known' : 'Live') + '</span>';
+  }
   return '<span class="small">' + (match.state === 'upcoming' ? 'Scheduled' : 'Result') + '</span>';
 }
 function teamScore(value) {
@@ -106,6 +109,17 @@ function scorecard(data) {
       row.stats.map(stat => '<td class="mono">' + esc(stat || '–') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>' : '<p class="empty">No figures yet.</p>') +
     (card.total ? '<div class="section-head small">' + esc(card.runs) + ' ' + esc(card.total) + (card.extras ? ' · Extras ' + esc(card.extras) : '') + '</div>' : '') + '</section>').join('');
 }
+function deliveries(match) {
+  if (!match.recentBalls?.length) return '';
+  const chips = match.recentBalls.map(ball => {
+    const result = ball.wicket ? 'Wicket' : ball.event === 'WD' ? 'Wide' : ball.event === 'NB' ? 'No-ball' :
+      ball.runs === 0 ? 'Dot ball' : ball.runs + (ball.runs === 1 ? ' run' : ' runs');
+    const color = ball.wicket ? 'wicket' : ball.event === '4' ? 'four' : ball.event === '6' ? 'six' : '';
+    return '<span class="chip mono ' + color + '" title="' + esc(ball.over + ' · ' + result) + '" aria-label="' +
+      esc(ball.over + ' · ' + result) + '">' + esc(ball.runs === 0 && !ball.wicket && ball.event === '0' ? '•' : ball.event) + '</span>';
+  });
+  return '<div class="score-footer"><span class="small">Latest balls</span><div class="chips">' + chips.reverse().join('') + '</div></div>';
+}
 function renderDetail() {
   if (!id || mini) return;
   const detail = $('#score-detail');
@@ -119,7 +133,9 @@ function renderDetail() {
   document.title = match.title + ' · Krikbuzz Live';
   detail.innerHTML = '<a href="/" class="link-button detail-back">← All matches</a><div class="match-heading"><div><p class="eyebrow">' + esc(match.league) +
     '</p><h1>' + esc(match.title.replace(/\bv\b/, 'vs')) + '</h1></div>' + stateLabel(match, stale) +
-    '</div><div class="panel real-score">' + teamRows(match) + '<p class="fixture-status">' + esc(caption(match)) + '</p>' + (match.venue ? '<p class="small">' + esc(match.venue) + '</p>' : '') + '</div>' +
+    '</div><div class="panel"><div class="real-score">' + teamRows(match) + '<p class="fixture-status">' + esc(caption(match)) + '</p>' + (match.venue ? '<p class="small">' + esc(match.venue) + '</p>' : '') +
+    (match.scoreSource ? '<p class="small">Scores from ' + esc(match.scoreSource) + '</p>' : '') +
+    '</div>' + deliveries(match) + '</div>' +
     '<div class="detail-toolbar"><h2>Scorecard</h2><button type="button" class="button" data-action="pin">' + (pin && widgetTrack() === id ? 'Unpin score' : 'Pin score') + '</button></div><div class="innings-grid">' +
     (cards ? scorecard(cards.cards) : (cardProblem ? '<p class="panel empty">Scorecard temporarily unavailable.</p>' : '<p class="panel empty">Loading scorecard…</p>')) +
     '</div>' + (cards?.cardStale ? '<p class="source">Saved scorecard · ' + time(cards.cardAt) + '</p>' : '');

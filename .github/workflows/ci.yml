@@ -10,6 +10,7 @@ jobs:
           node-version: '24'
       - run: node --test test/*.test.mjs
       - run: node test/contract.mjs
+      - run: node test/roanuz-contract.mjs
       - run: node test/hubs.mjs
   macos:
     runs-on: macos-latest
