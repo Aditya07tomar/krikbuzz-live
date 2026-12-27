@@ -29,4 +29,4 @@ flowchart LR
 - Wides and no-balls use provider event IDs and do not advance legal overs. The score, crease stats and commentary share a sequenced snapshot.
 - Gemini selects server-computed fact IDs. Missing model access uses deterministic cricket facts. No model output can introduce a new match statistic.
 - At 100,000 fans, connections, backpressure and egress exhaust the single public hub first. The next iteration would separate a single ingestion worker from horizontally scaled hubs and use shared delivery events with replay backed by PostgreSQL.
-- Render’s free service can sleep when idle. Reviewer mode enables a dedicated fan login while transactional signup waits for a verified sender.
+- Render’s free service can sleep when idle. The public match board remains available when the transactional email transport is unconfigured.

@@ -65,7 +65,6 @@ export async function checkPasswordBreach(password) {
 }
 
 export function verificationMailer(env) {
-  if (env.EMAIL_SIGNUP_DISABLED === '1') return null;
   const providers = [];
   const from = env.OTP_FROM ?? '';
   const sender = from.includes('<') ? from.slice(from.lastIndexOf('<') + 1).replace(/>$/, '').trim() : from;
@@ -168,9 +167,11 @@ export async function createAuth(database, { secret, mail, cache, secure = true,
     if (signup && (!name || name.length > 40 || /[<>\p{Cc}]/u.test(name))) fail(400, 'Enter a name up to 40 characters.');
     if (signup) {
       securePassword(input.password);
+    }
+    if (!mail) fail(503, 'Verification emails are temporarily unavailable.');
+    if (signup) {
       if (await screenPassword(input.password)) fail(400, 'Choose a password that has not appeared in a known breach.');
     }
-    if (!mail) fail(503, 'Email signup is unavailable. Use the reviewer login if one was provided.');
     const password = signup ? await hashPassword(input.password) : null;
     const code = String(randomInt(100000, 1000000));
     const time = now();
@@ -276,10 +277,15 @@ export async function createAuth(database, { secret, mail, cache, secure = true,
     });
   }
   async function authenticate(req) {
-    const access = readCookie(req, 'krikbuzz_session');
+    const access = accessToken(req);
     if (!access) return null;
     return query('SELECT users.* FROM auth_access JOIN users ON auth_access."user"=users.id WHERE digest=? AND expires>? AND verified=1')
       .get(digest(access), now());
+  }
+  function accessToken(req) {
+    const authorization = req.headers.authorization;
+    return authorization === undefined ? readCookie(req, 'krikbuzz_session') :
+      /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(authorization)?.[1];
   }
   async function refresh(req) {
     const raw = readCookie(req, 'krikbuzz_refresh');
@@ -298,8 +304,8 @@ export async function createAuth(database, { secret, mail, cache, secure = true,
     return result;
   }
   async function logout(req) {
-    const raw = readCookie(req, 'krikbuzz_refresh');
-    const access = readCookie(req, 'krikbuzz_session');
+    const raw = req.headers.authorization === undefined ? readCookie(req, 'krikbuzz_refresh') : null;
+    const access = accessToken(req);
     const row = raw && await query('SELECT family FROM auth_refresh WHERE digest=?').get(digest(raw)) ||
       access && await query('SELECT family FROM auth_access WHERE digest=?').get(digest(access));
     if (row) await db.transaction(() => revoke(row.family));

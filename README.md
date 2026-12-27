@@ -70,7 +70,8 @@ Run `npm run build` to create the Cloudflare Pages bundle in `dist/`. The [deplo
 ## Evaluation
 
 - Public scoreboards, real fixture replay, scorecards, charts, XIs, share and mini-score are available without login.
-- For the hosted review deployment use `reviewer@krikbuzz.example` and the dedicated password provided with the submission. It is a verified fan account. Local development uses the OTP printed to the server console. Live inbox signup requires a configured email sender.
+- Create a fan account with your own email. Local development prints the verification code in the server console. Live inbox signup requires a configured email sender.
+- The API accepts bearer tokens from login and OTP verification. `POST /api/auth/signup` starts the email challenge and returns HTTP 202. `POST /api/auth/verify-otp` completes signup and returns the account and token using the challenge cookie from the first request.
 - Predictions, chat, and match Q&A are available to verified fans. Gemini is optional for match facts. Android and iOS builds pass CI. Overlay permissions and signed Live Activity delivery still need device verification.
 - The required REST paths and `/ws?matchId=…&since=…` entry point are covered by the contract tests. The real-match default leaves the simulator disabled.
 

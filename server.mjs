@@ -233,10 +233,6 @@ if (process.argv.includes('--migrate-only')) {
   process.exit(0);
 }
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
-if (process.env.REVIEWER_EMAIL && credentials(process.env.REVIEWER_PASSWORD)) {
-  await storage.prepare(`INSERT INTO users(email,name,password,role,verified) VALUES (?,?,?,'fan',1) ON CONFLICT(email) DO NOTHING`)
-    .run(process.env.REVIEWER_EMAIL.trim().toLowerCase(), 'Match reviewer', await accounts.hashPassword(process.env.REVIEWER_PASSWORD));
-}
 const digest = token => createHash('sha256').update(token).digest('hex');
 function publicUser(user) {
   return { id: user.id, email: user.email, name: user.name, role: user.role };
@@ -421,7 +417,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('access-control-allow-credentials', 'true');
       res.setHeader('vary', 'Origin');
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, { 'access-control-allow-methods': 'GET, POST, DELETE', 'access-control-allow-headers': 'Content-Type' });
+        res.writeHead(204, { 'access-control-allow-methods': 'GET, POST, DELETE', 'access-control-allow-headers': 'Content-Type, Authorization' });
         return res.end();
       }
     }
@@ -451,7 +447,7 @@ const server = http.createServer(async (req, res) => {
         const result = await accounts.login(input);
         if (legacyDemo) return sendSession(res, result.user, 200);
         accounts.cookies(res, result);
-        return json(res, { user: result.user });
+        return json(res, { token: result.access, user: result.user });
       }
       const challengeCookie = 'krikbuzz_challenge';
       if (['signup', 'resend-otp', 'password-reset'].includes(action)) {
@@ -465,12 +461,12 @@ const server = http.createServer(async (req, res) => {
         const result = await accounts.verify(input, action === 'reset-password', accounts.readCookie(req, challengeCookie));
         if (result.ok) return json(res, result);
         accounts.cookies(res, result);
-        return json(res, { user: result.user }, 201);
+        return json(res, { token: result.access, user: result.user }, 201);
       }
       if (action === 'refresh' && !legacyDemo) {
         const result = await accounts.refresh(req);
         accounts.cookies(res, result);
-        return json(res, { user: result.user });
+        return json(res, { token: result.access, user: result.user });
       }
       if (action === 'logout') {
         if (legacyDemo) {

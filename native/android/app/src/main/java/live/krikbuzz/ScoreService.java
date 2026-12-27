@@ -63,7 +63,7 @@ public final class ScoreService extends Service {
             return START_NOT_STICKY;
         }
         preferences = getSharedPreferences("score", MODE_PRIVATE);
-        String nextUrl = preferences.getString("server", "");
+        String nextUrl = preferences.getString("server", MainActivity.DEFAULT_SERVER);
         if (active && nextUrl.equals(configuredUrl)) return START_NOT_STICKY;
         configuredUrl = nextUrl;
         Uri parsed = Uri.parse(nextUrl);
@@ -99,7 +99,7 @@ public final class ScoreService extends Service {
         headline = new TextView(this);
         headline.setMinHeight(dp(40));
         headline.setGravity(Gravity.CENTER_VERTICAL);
-        headline.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        headline.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         headline.setTextColor(Color.parseColor("#cafa72"));
         headline.setOnClickListener(v -> { expanded = !expanded; draw(); });
         headline.setOnTouchListener((v, event) -> move(event));

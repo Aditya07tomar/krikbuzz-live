@@ -42,8 +42,10 @@ struct Event: Decodable { let type: String; let seq: Int?; let nextScore: Score?
     var connected = false
     var lastBall = ""
     var configuredURL: URL {
-        let value = ProcessInfo.processInfo.environment["KRIKBUZZ_URL"] ?? preferences.string(forKey: "server") ?? "http://127.0.0.1:3000"
-        return URL(string: value) ?? URL(string: "http://127.0.0.1:3000")!
+        let defaultServer = URL(string: "https://krikbuzz-live-9pm2.onrender.com")!
+        let value = preferences.string(forKey: "server") ?? ProcessInfo.processInfo.environment["KRIKBUZZ_URL"]
+        guard let value, let url = URL(string: value), url.host != nil else { return defaultServer }
+        return url
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)

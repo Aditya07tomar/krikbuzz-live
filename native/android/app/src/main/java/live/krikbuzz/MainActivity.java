@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
+    static final String DEFAULT_SERVER = "https://krikbuzz-live-9pm2.onrender.com";
     private EditText server;
     private boolean requested;
     private boolean fromWebsite;
@@ -35,7 +36,7 @@ public final class MainActivity extends Activity {
         server.setHint("https://your-match-server");
         server.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
         server.setSingleLine();
-        server.setText(getSharedPreferences("score", MODE_PRIVATE).getString("server", ""));
+        server.setText(getSharedPreferences("score", MODE_PRIVATE).getString("server", DEFAULT_SERVER));
         layout.addView(server);
         Button pin = new Button(this);
         pin.setText("Pin over apps");
@@ -49,6 +50,7 @@ public final class MainActivity extends Activity {
         if (bundle != null) {
             requested = bundle.getBoolean("requested");
             fromWebsite = bundle.getBoolean("fromWebsite");
+            pendingPin = bundle.getString("pendingPin");
         } else {
             handleLink(getIntent());
         }
@@ -64,6 +66,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(state);
         state.putBoolean("requested", requested);
         state.putBoolean("fromWebsite", fromWebsite);
+        state.putString("pendingPin", pendingPin);
     }
 
     private void handleLink(Intent intent) {

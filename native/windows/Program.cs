@@ -13,7 +13,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        var url = args.FirstOrDefault() ?? Environment.GetEnvironmentVariable("KRIKBUZZ_URL") ?? "http://127.0.0.1:3000";
+        var url = args.FirstOrDefault() ?? Environment.GetEnvironmentVariable("KRIKBUZZ_URL") ?? "https://krikbuzz-live-9pm2.onrender.com";
         if (!Uri.TryCreate(url, UriKind.Absolute, out var server) || server.Scheme is not ("http" or "https"))
         {
             MessageBox.Show("Set KRIKBUZZ_URL to the match server URL.");

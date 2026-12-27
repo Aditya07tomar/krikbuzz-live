@@ -18,9 +18,3 @@ services:
         sync: false
       - key: OTP_SECRET
         generateValue: true
-      - key: EMAIL_SIGNUP_DISABLED
-        value: '1'
-      - key: REVIEWER_EMAIL
-        value: reviewer@krikbuzz.example
-      - key: REVIEWER_PASSWORD
-        sync: false

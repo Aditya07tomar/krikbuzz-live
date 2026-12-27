@@ -34,11 +34,20 @@ async function sendActivity(devices, content, time, ended, settle) {
   try {
     await Promise.allSettled(devices.map(({ token }) => new Promise((resolve, reject) => {
       let status;
+      let response = '';
       const req = client.request({ ':method': 'POST', ':path': '/3/device/' + token, authorization: 'bearer ' + bearer(), 'apns-topic': APNS_BUNDLE + '.push-type.liveactivity', 'apns-push-type': 'liveactivity', 'apns-priority': '5' });
       req.on('response', headers => { status = headers[':status']; });
       req.on('error', reject);
-      req.on('end', () => { Promise.resolve(settle(token, status)).then(resolve, reject); });
-      req.on('data', () => {});
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        if (response.length < 512) response += chunk;
+      });
+      req.on('end', () => {
+        let reason;
+        try { reason = JSON.parse(response).reason; } catch { /* Success has an empty response. */ }
+        if (status !== 200) console.error('APNs response', status, reason ?? 'unknown');
+        Promise.resolve(settle(token, status)).then(resolve, reject);
+      });
       req.setTimeout(5000, () => req.destroy(new Error('APNs timed out')));
       req.end(payload);
     })));
@@ -53,8 +62,7 @@ export async function publishActivity(db, ball) {
   await sendActivity(devices, { team: ball.score.team, runs: ball.score.runs, wickets: ball.score.wickets,
     overs: ball.score.overs, needed: ball.score.needed, ballsLeft: ball.score.ballsLeft, updated: time, result: ball.result?.text ?? null
   }, time, ended, (token, status) => {
-    if (status === 410 || status === 400 || (status === 200 && ended)) db.prepare('DELETE FROM activities WHERE token=?').run(token);
-    else if (status !== 200) console.error('APNs returned HTTP', status);
+    if (status === 410 || (status === 200 && ended)) db.prepare('DELETE FROM activities WHERE token=?').run(token);
   });
 }
 
@@ -97,9 +105,8 @@ export async function updateRealActivities(database, real) {
       const time = Math.floor(Date.now() / 1000);
       const ended = data.match.state === 'results';
       await sendActivity(devices, { ...info, updated: Math.floor(data.at / 1000) }, time, ended, async (token, status) => {
-        if (status === 410 || status === 400 || (status === 200 && ended)) await db.prepare('DELETE FROM real_activities WHERE token=?').run(token);
+        if (status === 410 || (status === 200 && ended)) await db.prepare('DELETE FROM real_activities WHERE token=?').run(token);
         else if (status === 200) await db.prepare('UPDATE real_activities SET last=? WHERE token=?').run(fingerprint, token);
-        else console.error('APNs returned HTTP', status);
       });
     }
   } finally { following = false; }

@@ -1,6 +1,8 @@
 # Deploy Krikbuzz Live
 
-The frontend is a static Cloudflare Pages build. The Node.js service runs as a non-root Docker user on Render and can also run on any service that supplies `PORT`. Production uses PostgreSQL for durable matches, accounts, sessions, chat and predictions. SQLite remains available for local development. Redis caches scores for five seconds and provides short-lived OTP and rate-limit records. PostgreSQL stays authoritative when Redis is unreachable.
+The [public deployment](https://krikbuzz-live-9pm2.onrender.com/) serves the frontend and API together on Render. The Node.js service runs as a non-root Docker user. PostgreSQL stores matches, accounts, sessions, chat and predictions. SQLite remains available for local development. Redis caches scores for five seconds and provides short-lived OTP and rate-limit records. PostgreSQL stays authoritative when Redis is unreachable. Cloudflare Pages is an optional separate front end.
+
+On the existing Render service, add `OTP_FROM` and either `BREVO_API_KEY` or `RESEND_API_KEY` in Environment. Use a sender approved by that provider and save and deploy on the same service to keep its public URL. Render's free service blocks the standard SMTP ports, so use one of the HTTPS transports. Test delivery and verification from a real inbox. [Render free-service limits](https://render.com/docs/free#other-limitations)
 
 ```mermaid
 flowchart LR

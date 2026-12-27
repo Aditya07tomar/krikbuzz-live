@@ -5,12 +5,13 @@ import SwiftUI
     var body: some Scene { WindowGroup { FollowView() } }
 }
 struct FollowView: View {
-    @AppStorage("matchServer") private var server = ""
+    @AppStorage("matchServer") private var server = "https://krikbuzz-live-9pm2.onrender.com"
     @State private var activity: Activity<MatchActivity>?
     @State private var details = ""
     @State private var working = false
     @State private var updates: Task<Void, Never>?
     @State private var pendingLink: URL?
+    @State private var pushRegistered = false
     @Environment(\.scenePhase) private var phase
 
     struct RealScore: Decodable {
@@ -73,6 +74,10 @@ struct FollowView: View {
                 observe(previous)
             }
         }
+        .task(id: phase == .active ? activity?.id : nil) {
+            guard phase == .active, let current = activity else { return }
+            await updateWhileOpen(current)
+        }
     }
 
     @MainActor private func openPending() async {
@@ -102,20 +107,12 @@ struct FollowView: View {
             origin.fragment = nil
             let endpoint = origin.url!
             let target = selected.range(of: #"^espn-[0-9]+-[0-9]+$"#, options: .regularExpression) == nil ? "featured" : selected
-            let (data, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("api/cricket/" + target))
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let real = try JSONDecoder().decode(RealScore.self, from: data)
+            let real = try await score(from: endpoint, matchId: target)
             let match = real.match
-            guard !real.stale, match.state == "live",
-                  let team = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty }) ??
-                  match.teams.first(where: { !$0.score.isEmpty }) ?? match.teams.first else {
+            guard !real.stale, match.state == "live", let state = content(from: real) else {
                 details = "Choose a match that is live."
                 return
             }
-            let short = team.score.components(separatedBy: " (").first ?? team.score
-            let note = match.teams.map { $0.code + ($0.score.isEmpty ? "" : " " + ($0.score.components(separatedBy: " (").first ?? $0.score)) }.joined(separator: " · ")
-            let state = MatchActivity.ContentState(team: team.code, runs: 0, wickets: 0, overs: "", needed: nil,
-                ballsLeft: 0, updated: real.at / 1000, result: nil, displayScore: short.isEmpty ? "–" : short, matchNote: note)
             origin.queryItems = [URLQueryItem(name: "match", value: match.id)]
             let attributes = MatchActivity(fixture: 0, matchURL: origin.url!, realMatchId: match.id)
             let current = try Activity.request(attributes: attributes,
@@ -130,6 +127,7 @@ struct FollowView: View {
 
     @MainActor private func observe(_ activity: Activity<MatchActivity>) {
         updates?.cancel()
+        pushRegistered = false
         updates = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { @MainActor in
@@ -169,9 +167,52 @@ struct FollowView: View {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard (response as? HTTPURLResponse)?.statusCode == 202 else { throw URLError(.badServerResponse) }
             let registration = try JSONDecoder().decode(Registration.self, from: data)
+            guard !Task.isCancelled, self.activity?.id == activity.id else { return }
+            pushRegistered = registration.pushConfigured
             details = registration.pushConfigured ? "Follow the score on the Lock Screen or Dynamic Island." : "Live Activity opened. Background updates require APNs configuration on this server."
         } catch {
+            guard !Task.isCancelled, self.activity?.id == activity.id else { return }
             details = "Could not register background updates for this fixture."
+        }
+    }
+
+    private func score(from origin: URL, matchId: String) async throws -> RealScore {
+        let (data, response) = try await URLSession.shared.data(from: origin.appendingPathComponent("api/cricket/" + matchId))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(RealScore.self, from: data)
+    }
+
+    private func content(from real: RealScore) -> MatchActivity.ContentState? {
+        let match = real.match
+        guard let team = match.teams.first(where: { $0.id == match.battingTeamId && !$0.score.isEmpty }) ??
+                  match.teams.first(where: { !$0.score.isEmpty }) ?? match.teams.first else { return nil }
+        let short = team.score.components(separatedBy: " (").first ?? team.score
+        let note = match.teams.map { $0.code + ($0.score.isEmpty ? "" : " " + ($0.score.components(separatedBy: " (").first ?? $0.score)) }.joined(separator: " · ")
+        return MatchActivity.ContentState(team: team.code, runs: 0, wickets: 0, overs: "", needed: nil,
+            ballsLeft: 0, updated: real.at / 1000, result: match.state == "results" ? note : nil,
+            displayScore: short.isEmpty ? "–" : short, matchNote: note)
+    }
+
+    @MainActor private func updateWhileOpen(_ current: Activity<MatchActivity>) async {
+        guard let id = current.attributes.realMatchId,
+              var origin = URLComponents(url: current.attributes.matchURL, resolvingAgainstBaseURL: false) else { return }
+        origin.path = ""
+        origin.query = nil
+        origin.fragment = nil
+        guard let url = origin.url else { return }
+        while !Task.isCancelled, activity?.id == current.id {
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            guard !pushRegistered else { continue }
+            guard let real = try? await score(from: url, matchId: id), !Task.isCancelled,
+                  !pushRegistered, activity?.id == current.id, !real.stale, let state = content(from: real) else { continue }
+            let update = ActivityContent(state: state, staleDate: Date().addingTimeInterval(90))
+            if real.match.state == "results" {
+                await current.end(update, dismissalPolicy: .after(Date().addingTimeInterval(600)))
+                return
+            }
+            if state.updated >= current.content.state.updated {
+                await current.update(update)
+            }
         }
     }
 }

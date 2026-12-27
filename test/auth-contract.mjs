@@ -46,6 +46,7 @@ try {
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get('access-control-allow-origin'), allowedOrigin);
     assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+    assert.match(preflight.headers.get('access-control-allow-headers'), /Authorization/i);
   }
   const created = await call('/api/auth/signup', input, { origin: allowedOrigin, ...(direct ? { 'sec-fetch-site': 'cross-site' } : {}) });
   assert.equal(created.status, 202);
@@ -61,15 +62,24 @@ try {
   assert.equal((await call('/api/auth/resend-otp', { email: input.email }, { cookie: challenge })).status, 429);
   const approved = await call('/api/auth/verify-otp', verify, { cookie: challenge });
   assert.equal(approved.status, 201);
+  const verified = await approved.json();
+  assert.equal(verified.user.role, 'fan');
+  assert.match(verified.token, /^[\w-]{43}$/);
+  const bearer = token => ({ authorization: 'Bearer ' + token });
+  assert.equal((await call('/api/auth/session', undefined, bearer(verified.token))).status, 200);
   const cookie = jar(approved);
   assert.equal((await call('/api/auth/session', undefined, { cookie })).status, 200);
   const rotated = await call('/api/auth/refresh', {}, { cookie });
   assert.equal(rotated.status, 200);
+  assert.equal((await call('/api/auth/session', undefined, bearer(verified.token))).status, 401);
   assert.equal((await call('/api/auth/refresh', {}, { cookie })).status, 401);
   assert.equal((await call('/api/auth/session', undefined, { cookie: jar(rotated) })).status, 401);
   const login = await call('/api/auth/login', { email: input.email, password: input.password });
   assert.equal(login.status, 200);
-  assert.equal((await call('/api/auth/logout', {}, { cookie: jar(login) })).status, 200);
+  const { token } = await login.json();
+  assert.match(token, /^[\w-]{43}$/);
+  assert.equal((await call('/api/auth/session', undefined, bearer(token))).status, 200);
+  assert.equal((await call('/api/auth/logout', {}, bearer(token))).status, 200);
   assert.equal((await call('/api/auth/session', undefined, { cookie: jar(login) })).status, 401);
   console.log('Auth HTTP contract passed for OTP signup, verification, origin checks, request limits, session rotation, reuse and logout.');
 } finally {
