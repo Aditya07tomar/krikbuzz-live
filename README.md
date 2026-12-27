@@ -62,3 +62,5 @@ The two-hub test runs separate API processes against one SQLite database on the 
 - **Replay.** A socket starts with the last applied sequence. The hub captures the committed upper bound, sends stored balls, drains arrivals buffered during replay, then emits `ready`. Commentary, chat, and leaderboard updates do not advance the delivery cursor.
 - **AI grounding.** The model selects from factual commentary choices or classifies a question. The server resolves the match data and computes every answer figure. The delivery transaction completes before any AI call.
 - **100,000 fans.** Outbound bandwidth, sockets, and reconnect surges dominate. A 500-byte delivery to 100,000 fans every 2.5 seconds already requires about 20 MB/s in ball payloads. This repository’s 50-client test measures localhost delivery. A hosted benchmark and a shared-database deployment are separate verification steps.
+
+For OTP, production environment, schema updates and the verification matrix, see [Production deployment](PRODUCTION.md).

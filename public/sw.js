@@ -1,5 +1,5 @@
-const name = 'krikbuzz-v3';
-const shell = ['/', '/matches.js', '/fan.js', '/matches.css', '/style.css', '/icon.svg', '/manifest.json'];
+const name = 'krikbuzz-v5';
+const shell = ['/', '/inter.woff2', '/matches.js', '/broadcast.js', '/fan.js', '/matches.css', '/style.css', '/icon.svg', '/manifest.json'];
 self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(shell)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('krikbuzz-') && key !== name).map(key => caches.delete(key)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', event => {

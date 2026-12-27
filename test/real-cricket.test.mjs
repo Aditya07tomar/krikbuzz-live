@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { applyMatchScore, normalizeBoard, normalizeCards, normalizeMatchScore, realCricket } from '../real-cricket.mjs';
+import { applyMatchScore, normalizeBoard, normalizeCards, normalizeLineups, normalizeMatchScore, realCricket } from '../real-cricket.mjs';
 
 test('the board separates states and preserves multi-innings scores and unknown start times', () => {
   const fixture = (id, status, year, score = '') => ({
@@ -24,13 +24,13 @@ test('the board separates states and preserves multi-innings scores and unknown 
 
 test('scorecards retain zeroes and skip players with no figures', () => {
   const cards = normalizeCards({ matchcards: [
-    { headline: 'Bowling', inningsNumber: '1', playerDetails: [{ playerName: 'Bowler', overs: '2.3', maidens: '0', runs: '7', wickets: '1' }] },
+    { headline: 'Bowling', inningsNumber: '1', playerDetails: [{ playerName: 'Bowler', overs: '2.3', maidens: '0', conceded: '7', wickets: '1', economyRate: '2.80', dotBalls: '5' }] },
     { headline: 'Batting', inningsNumber: '1', playerDetails: [{ playerName: 'Batter', runs: '0', ballsFaced: '3' }, { playerName: 'Waiting', runs: '' }] }
   ] });
   assert.deepEqual(cards.map(card => card.heading), ['Batting', 'Bowling']);
-  assert.deepEqual(cards[0].rows[0].stats, ['0', '3', '', '']);
+  assert.deepEqual(cards[0].rows[0].stats, ['0', '3', '', '', '0.00']);
   assert.equal(cards[0].rows.length, 1);
-  assert.deepEqual(cards[1].rows[0].stats, ['2.3', '0', '7', '1']);
+  assert.deepEqual(cards[1].rows[0].stats, ['2.3', '0', '7', '1', '2.80', '5']);
 });
 
 test('major ICC events and senior international fixtures outrank league and youth matches in every tab', () => {
@@ -115,4 +115,43 @@ test('a watched fixture publishes a fresher score from the match endpoint before
     clearTimeout(timer);
     stop?.();
   }
+});
+
+test('a toss promotes a scheduled fixture before the first ball and only published starters form the XI', () => {
+  const team = { id: '2', name: 'India', logos: [{ href: 'https://a.espncdn.com/india.png' }] };
+  const opponents = { id: '3', name: 'Sri Lanka' };
+  const note = { type: 'toss', text: 'India , elected to bat first' };
+  const board = normalizeBoard({ sports: [{ leagues: [{ id: '4', name: 'T20I', events: [{
+    id: '5', status: 'pre', date: '2026-12-27T11:00:00Z', notes: [note], competitors: [team, opponents]
+  }] }] }] });
+  assert.equal(board.upcoming.length, 0);
+  assert.equal(board.live[0].state, 'upcoming');
+  assert.equal(board.live[0].toss, 'India won the toss and chose to bat');
+  assert.equal(board.live[0].teams[0].logo, team.logos[0].href);
+  const roster = Array.from({ length: 12 }, (_, index) => ({
+    starter: index < 11, captain: index === 0, athlete: { id: String(index), name: 'Player ' + index }
+  }));
+  const details = { header: { competitions: [{ status: { type: { state: 'pre' } }, competitors: [team, opponents] }] },
+    rosters: [{ team, roster }] };
+  assert.equal(normalizeLineups(details)[0].xi.length, 0);
+  const [lineup] = normalizeLineups({ ...details, notes: [note] });
+  assert.equal(lineup.xi.length, 11);
+  assert.equal(lineup.squad.length, 12);
+  assert.equal(lineup.xi[0].captain, true);
+});
+
+test('board keeps the last good snapshot when the provider response is malformed', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const sample = { sports: [{ leagues: [{ id: '4', name: 'T20I', events: [{
+    id: '5', status: 'in', date: '2026-12-27T11:00:00Z',
+    competitors: [{ id: '2', name: 'India' }, { id: '3', name: 'Sri Lanka' }]
+  }] }] }] };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(sample));
+  const cricket = realCricket(db);
+  const first = await cricket.board();
+  fetch.mock.mockImplementation(async () => Response.json({}));
+  const saved = await cricket.board(true);
+  assert.equal(saved.stale, true);
+  assert.deepEqual(saved.live, first.live);
 });

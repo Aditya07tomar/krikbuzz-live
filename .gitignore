@@ -11,3 +11,7 @@ local.properties
 *.xcodeproj/
 native/ios/Generated*Info.plist
 native/ios/Score.entitlements
+.env.*
+!.env.example
+playwright-report/
+test-results/

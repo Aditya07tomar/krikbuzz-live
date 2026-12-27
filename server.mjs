@@ -1,7 +1,7 @@
 import http from 'node:http';
+import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, randomInt, createHash, scrypt, timingSafeEqual } from 'node:crypto';
-import { promisify } from 'node:util';
+import { randomBytes, randomInt, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, createReadStream } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
@@ -12,10 +12,22 @@ import { registerActivity, publishActivity, registerRealActivity, updateRealActi
 import { authorizedRoanuz, matchMap, readRoanuzBody, roanuzFeed } from './roanuz.mjs';
 import { realFan } from './real-fan.mjs';
 import { realCricket } from './real-cricket.mjs';
+import { matchId as matchIdSchema, productionSettings, realWebSocket, validFields } from './protocol.mts';
+import { checkPasswordBreach, createAuth, verificationMailer } from './auth.mjs';
 import { publicPushKey, pushWicket, validateSubscription } from './push.mjs';
 
-const hashPassword = promisify(scrypt);
 const demoEnabled = process.env.ENABLE_DEMO === '1';
+const production = process.env.NODE_ENV === 'production';
+const legacyDemo = demoEnabled && !production;
+const frontend = process.env.FRONTEND_URL;
+function validateFields(input, action) {
+  if (!validFields(action, input)) fail(400, 'Missing, invalid or unexpected request field.');
+}
+const secureCookies = production || process.env.COOKIE_SECURE === '1';
+if (production) {
+  const settings = productionSettings.safeParse(process.env);
+  if (!settings.success) throw new Error('Invalid production settings: ' + settings.error.issues.map(issue => issue.path.join('.')).join(', '));
+}
 const root = dirname(fileURLToPath(import.meta.url));
 const path = process.env.DB_PATH || join(root, 'data/krikbuzz.sqlite');
 if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -171,7 +183,13 @@ async function commentaryWorker() {
 
 const roanuzKey = process.env.ROANUZ_API_KEY;
 const provider = roanuzKey ? roanuzFeed(db, matchMap(process.env.ROANUZ_MATCH_MAP)) : null;
-const real = realCricket(db, provider);
+let nextBoardWarm = 0;
+const real = realCricket(db, provider, current => {
+  if (nextBoardWarm > Date.now()) return;
+  nextBoardWarm = Date.now() + 7500;
+  void Promise.allSettled(current.live.filter(match => match.state === 'live' && match.scoreSource !== 'Roanuz').slice(0, 3)
+    .map(match => fan.availability(match.id)));
+});
 const fan = realFan(db, real, { onWicket: (match, ball) => {
   pushWicket(db, { match, seq: ball.seq, wicket: true, commentary: ball.dismissed + ' is out.',
     score: { team: ball.team, runs: ball.total ?? '–', wickets: ball.wickets ?? '–' } }).catch(console.error);
@@ -183,11 +201,14 @@ if (publicPushKey) setInterval(async () => {
   } catch (error) { console.error(error); }
 }, 9500).unref();
 
+const accounts = await createAuth(db, { secret: process.env.OTP_SECRET || randomBytes(32), mail: verificationMailer(process.env), secure: secureCookies, legacyDemo, screenPassword: production ? checkPasswordBreach : undefined });
+if (process.argv.includes('--migrate-only')) {
+  db.close();
+  console.log(JSON.stringify({ level: 'info', event: 'migrations_complete' }));
+  process.exit(0);
+}
 const credentials = value => typeof value === 'string' && value.length >= 8 && value.length <= 160;
 const digest = token => createHash('sha256').update(token).digest('hex');
-async function hash(password, salt = randomBytes(16).toString('hex')) {
-  return salt + ':' + (await hashPassword(password, salt, 64)).toString('hex');
-}
 function publicUser(user) {
   return { id: user.id, email: user.email, name: user.name, role: user.role };
 }
@@ -217,13 +238,14 @@ function sendSession(res, user, status) {
   return json(res, result, status);
 }
 function auth(req) {
+  if (!legacyDemo) return accounts.authenticate(req);
   const token = tokenFor(req);
   return token && statement('SELECT users.* FROM users JOIN sessions ON sessions.user=users.id WHERE digest=? AND expires>?').get(digest(token), Date.now());
 }
 if (process.env.ADMIN_EMAIL && credentials(process.env.ADMIN_PASSWORD)) {
-  statement('INSERT OR IGNORE INTO users(email,name,password,role) VALUES (?,?,?,?)').run(process.env.ADMIN_EMAIL.trim().toLowerCase(), 'Match admin', await hash(process.env.ADMIN_PASSWORD), 'admin');
+  statement('INSERT OR IGNORE INTO users(email,name,password,role,verified) VALUES (?,?,?,?,1)')
+    .run(process.env.ADMIN_EMAIL.trim().toLowerCase(), 'Match admin', await accounts.hashPassword(process.env.ADMIN_PASSWORD), 'admin');
 }
-const dummyHash = await hash(randomBytes(24).toString('hex'));
 
 function fail(status, message) { throw Object.assign(new Error(message), { status }); }
 function json(res, value, status = 200) {
@@ -231,6 +253,7 @@ function json(res, value, status = 200) {
   res.end(JSON.stringify(value));
 }
 async function body(req) {
+  if (Number(req.headers['content-length'] ?? 0) > 8192) fail(413, 'Request is too large.');
   const chunks = [];
   let bytes = 0;
   for await (const chunk of req) {
@@ -315,8 +338,13 @@ async function ask(question) {
 
 const authAttempts = new Map();
 const askAttempts = new Map();
+function clientIP(req) {
+  const peer = req.socket.remoteAddress ?? 'unknown';
+  const forwarded = req.headers['x-real-ip'];
+  return process.env.TRUSTED_PROXY_IP === peer && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : peer;
+}
 function rateByIp(req, attempts, limit, span) {
-  const ip = req.socket.remoteAddress;
+  const ip = clientIP(req);
   const now = Date.now();
   if (attempts.size > 10000) for (const [key, entry] of attempts) if (entry.until <= now) attempts.delete(key);
   const old = attempts.get(ip);
@@ -324,44 +352,104 @@ function rateByIp(req, attempts, limit, span) {
   attempts.set(ip, entry);
   if (++entry.count > limit) fail(429, 'Too many requests. Try again shortly.');
 }
-const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const assets = new Set(['/fan.js', '/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
+const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
+const assets = new Set(['/inter.woff2', '/broadcast.js', '/fan.js', '/matches.js', '/matches.css', '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg']);
+const activeStreams = new Set();
 const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
-  res.setHeader('referrer-policy', 'no-referrer');
-  const url = new URL(req.url, 'http://localhost');
+  res.setHeader('referrer-policy', 'strict-origin-when-cross-origin');
+  res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('permissions-policy', 'camera=(), microphone=(self), geolocation=()');
+  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://a.espncdn.com https://images.icc-cricket.com https://www.rajasthanroyals.com https://media-cdn.cortextech.io https://www.sundaytimes.lk; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+  if (secureCookies) res.setHeader('strict-transport-security', 'max-age=31536000');
+
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return json(res, { error: 'Invalid request URL.' }, 400); }
   const route = url.pathname;
   const is = (method, target) => req.method === method && route === target;
   try {
     if (is('GET', '/api/health')) return json(res, { status: 'ok' });
-    if (is('POST', '/api/auth/signup') || is('POST', '/api/auth/login')) {
-      rateByIp(req, authAttempts, 25, 60000);
-      const { email: input, password, name } = await body(req);
-      const email = typeof input === 'string' ? input.trim().toLowerCase() : '';
-      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !credentials(password)) fail(400, 'Use a valid email and a password of at least eight characters.');
-      if (route.endsWith('signup')) {
-        if (typeof name !== 'string' || !name.trim() || name.trim().length > 40) fail(400, 'Enter a name up to 40 characters.');
-        const encoded = await hash(password);
-        const result = statement('INSERT OR IGNORE INTO users(email,name,password,role) VALUES (?,?,?,?)').run(email, name.trim(), encoded, 'fan');
-        if (!result.changes) fail(409, 'An account already uses that email.');
-        return sendSession(res, { id: Number(result.lastInsertRowid), email, name: name.trim(), role: 'fan' }, 201);
+    const origin = req.headers.origin;
+    const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    let sentFrom = origin;
+    if (!sentFrom && req.headers.referer) {
+      try { sentFrom = new URL(req.headers.referer).origin; }
+      catch { fail(403, 'Origin not allowed.'); }
+    }
+    const expectedOrigin = frontend || (secureCookies ? 'https://' : 'http://') + req.headers.host;
+    if (isWrite && (req.headers['sec-fetch-site'] === 'cross-site' || sentFrom && sentFrom !== expectedOrigin)) fail(403, 'Origin not allowed.');
+    if (frontend && origin === frontend) {
+      res.setHeader('access-control-allow-origin', frontend);
+      res.setHeader('access-control-allow-credentials', 'true');
+      res.setHeader('vary', 'Origin');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, { 'access-control-allow-methods': 'GET, POST, DELETE', 'access-control-allow-headers': 'Content-Type' });
+        return res.end();
       }
-      const user = statement('SELECT * FROM users WHERE email=?').get(email);
-      const stored = user?.password ?? dummyHash;
-      const candidate = await hash(password, stored.split(':')[0]);
-      if (!timingSafeEqual(Buffer.from(stored), Buffer.from(candidate)) || !user) fail(401, 'Email or password is incorrect.');
-      return sendSession(res, user);
+    }
+    if (is('GET', '/health')) return json(res, { status: 'ok' });
+    if (is('GET', '/ready')) {
+      statement('SELECT 1').get();
+      const ready = !process.env.REDIS_URL || Boolean(redisPublisher?.isReady);
+      return json(res, { status: ready ? 'ok' : 'unavailable' }, ready ? 200 : 503);
+    }
+    if (req.method === 'POST' && route.startsWith('/api/auth/')) {
+      const action = route.slice('/api/auth/'.length);
+      rateByIp(req, authAttempts, 25, 60000);
+      const input = await body(req);
+      if (!legacyDemo) validateFields(input, action);
+      if (action === 'signup' && legacyDemo) {
+        const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+        const name = typeof input.name === 'string' ? input.name.trim() : '';
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || !credentials(input.password) ||
+            !name || name.length > 40 || /[<>\p{Cc}]/u.test(name)) fail(400, 'Use a valid email, name and password.');
+        const encoded = await accounts.hashPassword(input.password);
+        const saved = statement("INSERT OR IGNORE INTO users(email,name,password,role,verified) VALUES (?,?,?,'fan',1)").run(email, name, encoded);
+        if (!saved.changes) fail(409, 'Unable to create account.');
+        return sendSession(res, { id: Number(saved.lastInsertRowid), email, name, role: 'fan' }, 201);
+      }
+      if (action === 'login') {
+        const result = await accounts.login(input);
+        if (legacyDemo) return sendSession(res, result.user, 200);
+        accounts.cookies(res, result);
+        return json(res, { user: result.user });
+      }
+      const challengeCookie = 'krikbuzz_challenge';
+      if (['signup', 'resend-otp', 'password-reset'].includes(action)) {
+        const mode = action === 'password-reset' ? 'reset' : action;
+        const existing = action === 'resend-otp' ? accounts.readCookie(req, challengeCookie) : null;
+        const { ticket, ...result } = await accounts.requestCode(input, clientIP(req), mode, existing ?? undefined);
+        res.setHeader('set-cookie', challengeCookie + '=' + ticket + '; Path=/api/auth; HttpOnly; SameSite=Lax; Max-Age=900' + (secureCookies ? '; Secure' : ''));
+        return json(res, result, 202);
+      }
+      if (action === 'verify-otp' || action === 'reset-password') {
+        const result = await accounts.verify(input, action === 'reset-password', accounts.readCookie(req, challengeCookie));
+        if (result.ok) return json(res, result);
+        accounts.cookies(res, result);
+        return json(res, { user: result.user }, 201);
+      }
+      if (action === 'refresh' && !legacyDemo) {
+        const result = accounts.refresh(req);
+        accounts.cookies(res, result);
+        return json(res, { user: result.user });
+      }
+      if (action === 'logout') {
+        if (legacyDemo) {
+          if (auth(req)) statement('DELETE FROM sessions WHERE digest=?').run(digest(tokenFor(req)));
+          cookie(res, '');
+        } else {
+          accounts.logout(req);
+          accounts.cookies(res, null);
+        }
+        return json(res, { ok: true });
+      }
+      fail(404, 'Not found.');
     }
     if (is('GET', '/api/auth/session')) {
       const user = auth(req);
       if (!user) fail(401, 'Sign in to continue.');
       return json(res, { user: publicUser(user) });
-    }
-    if (is('POST', '/api/auth/logout')) {
-      const user = auth(req);
-      if (user) statement('DELETE FROM sessions WHERE digest=?').run(digest(tokenFor(req)));
-      cookie(res, '');
-      return json(res, { ok: true });
     }
     if (is('GET', '/api/push/key')) return json(res, { key: publicPushKey });
     if (is('POST', '/api/push/subscription') || is('DELETE', '/api/push/subscription')) {
@@ -396,6 +484,8 @@ const server = http.createServer(async (req, res) => {
         'x-accel-buffering': 'no', connection: 'keep-alive'
       });
       res.write('retry: 4000\n\n');
+      activeStreams.add(res);
+      res.once('close', () => activeStreams.delete(res));
       const requested = url.searchParams.get('match');
       const matchId = /^espn-\d{1,12}-\d{1,12}$/.test(requested ?? '') ? requested : null;
       const unsubscribe = real.watch((event, data) => {
@@ -411,8 +501,9 @@ const server = http.createServer(async (req, res) => {
       catch { fail(503, 'The live cricket feed is temporarily unavailable.'); }
     }
     if (is('POST', '/api/cricket/activity')) {
-      const { matchId, token } = await body(req);
-      if (typeof matchId !== 'string' || !/^espn-\d{1,12}-\d{1,12}$/.test(matchId)) fail(400, 'Invalid cricket match.');
+      const input = await body(req);
+      validateFields(input, 'activity');
+      const { matchId, token } = input;
       const fixture = await real.fixture(matchId);
       if (!fixture) fail(404, 'Match data is unavailable.');
       return json(res, registerRealActivity(db, token, fixture.match), 202);
@@ -422,8 +513,15 @@ const server = http.createServer(async (req, res) => {
       const fixture = await real.fixture(realRoute[1]);
       if (!fixture) fail(realRoute[1] === 'featured' ? 503 : 404, 'Match data is unavailable.');
       if (!realRoute[2]) return json(res, fixture);
-      try { return json(res, { ...fixture, ...await real.scorecard(fixture.match) }); }
-      catch { fail(503, 'The scorecard is temporarily unavailable.'); }
+      try {
+        const detail = await real.scorecard(fixture.match);
+        const cards = fan.scorecards(detail.match, detail.lineups ?? [], detail.cards);
+        return json(res, { ...fixture, ...detail, cards });
+      } catch {
+        const cards = fan.scorecards(fixture.match, [], []);
+        if (cards.length) return json(res, { ...fixture, cards, cardStale: true });
+        fail(503, 'The scorecard is temporarily unavailable.');
+      }
     }
     if (is('GET', '/api/matches')) {
       const live = await real.board().catch(() => null);
@@ -432,7 +530,7 @@ const server = http.createServer(async (req, res) => {
     const routeMatch = route.match(/^\/api\/matches\/([^/]+)\/([^/]+)$/);
     if (routeMatch) {
       const [, matchId, action] = routeMatch;
-      if (/^espn-\d{1,12}-\d{1,12}$/.test(matchId)) {
+      if (matchIdSchema.safeParse(matchId).success) {
         const user = auth(req);
         if (req.method === 'GET' && action === 'stream') {
           const match = await real.fixture(matchId);
@@ -447,7 +545,9 @@ const server = http.createServer(async (req, res) => {
           if (!unsubscribe) fail(503, 'Live delivery stream is busy. Try again shortly.');
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
           res.write('retry: 4000\n\n');
-          send('replay', { balls: fan.recorded(matchId, since === null ? {} : { since }) });
+          activeStreams.add(res);
+          res.once('close', () => activeStreams.delete(res));
+          send('replay', { ...fan.matchSnapshot(matchId), balls: fan.recorded(matchId, since === null ? {} : { since }) });
           const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000);
           res.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
           return;
@@ -462,13 +562,15 @@ const server = http.createServer(async (req, res) => {
           const balls = fan.recorded(matchId, { since: after, before });
           return json(res, { balls });
         }
-        if (req.method === 'POST' && ['ask', 'predictions', 'chat'].includes(action)) {
-          if (action !== 'ask' && !user) fail(401, 'Sign in to continue.');
+        if (req.method === 'POST' && ['ask', 'predictions', 'chat', 'reactions'].includes(action)) {
+          if (!user) fail(401, 'Sign in to continue.');
           const input = await body(req);
-          const fixture = action === 'chat' ? (await real.fixture(matchId))?.match : await fan.availability(matchId);
+          validateFields(input, action);
+          const fixture = ['chat', 'reactions'].includes(action) ? (await real.fixture(matchId))?.match : await fan.availability(matchId);
           if (!fixture) fail(404, 'Match not found.');
-          if (action === 'ask') return json(res, await fan.ask(fixture, input.question, req.socket.remoteAddress));
+          if (action === 'ask') return json(res, await fan.ask(fixture, input.question, clientIP(req), user.id));
           if (action === 'chat') return json(res, { message: await fan.say(matchId, user, input.text) }, 201);
+          if (action === 'reactions') return json(res, { reactions: fan.react(matchId, user, input.emoji) }, 201);
           fan.predict(fixture, user, input);
           return json(res, fan.state(fixture, user), 201);
         }
@@ -577,14 +679,14 @@ const server = http.createServer(async (req, res) => {
     fail(404, 'Not found.');
   } catch (error) {
     if (res.headersSent) return res.destroy();
-    if (!error.status) console.error(error);
+    if (!error.status) console.error(JSON.stringify({ level: 'error', event: 'request_failed', method: req.method }));
     return json(res, { error: error.status ? error.message : 'An unexpected error occurred.' }, error.status ?? 500);
   }
 });
 
 const sockets = new Set();
 let eventCursor = statement('SELECT COALESCE(MAX(id),0) AS id FROM match_events').get().id;
-let redisPublisher;
+let redisPublisher, redisSubscriber;
 function storeEvent(event) {
   statement('INSERT INTO match_events(data) VALUES (?)').run(JSON.stringify(event));
 }
@@ -604,14 +706,14 @@ async function attachRedis() {
   if (!process.env.REDIS_URL) return;
   const { createClient } = await import('redis');
   const publisher = createClient({ url: process.env.REDIS_URL });
-  const subscriber = publisher.duplicate();
-  publisher.on('error', error => console.error('Redis publisher:', error.message));
-  subscriber.on('error', error => console.error('Redis subscriber:', error.message));
+  const subscriber = redisSubscriber = publisher.duplicate();
+  publisher.on('error', () => console.error(JSON.stringify({ level: 'error', event: 'redis_publisher_error' })));
+  subscriber.on('error', () => console.error(JSON.stringify({ level: 'error', event: 'redis_subscriber_error' })));
   redisPublisher = publisher;
   await Promise.all([publisher.connect(), subscriber.connect()]);
   await subscriber.subscribe('krikbuzz:demo:changes', flushEvents);
 }
-attachRedis().catch(error => console.error('Redis:', error.message));
+attachRedis().catch(() => console.error(JSON.stringify({ level: 'error', event: 'redis_connection_failed' })));
 if (process.env.SHARED_HUB === '1' || process.env.REDIS_URL) setInterval(flushEvents, 150).unref();
 function frame(payload, opcode = 1) {
   const data = Buffer.from(payload);
@@ -674,13 +776,17 @@ async function replayRealSocket(socket, id, since, waiting) {
 }
 
 server.on('upgrade', async (req, socket, head) => {
-  const url = new URL(req.url, 'http://localhost');
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); }
+  const expectedOrigin = frontend || (secureCookies ? 'https://' : 'http://') + req.headers.host;
+  if (req.headers.origin && req.headers.origin !== expectedOrigin) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   const key = req.headers['sec-websocket-key'];
   let since;
   try { since = cursor(url.searchParams.get('since')); }
   catch { return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); }
   const matchId = url.searchParams.get('matchId');
-  const realMatch = /^espn-\d{1,12}-\d{1,12}$/.test(matchId ?? '');
+  const realMatch = realWebSocket.safeParse(Object.fromEntries(url.searchParams)).success;
   const legacy = demoEnabled && matchId === 'demo';
   if ((!realMatch && !legacy) || url.pathname !== '/ws' || req.headers.upgrade?.toLowerCase() !== 'websocket' || req.headers['sec-websocket-version'] !== '13' || typeof key !== 'string' || !/^[A-Za-z0-9+/]{22}==$/.test(key)) return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
   socket.on('error', () => socket.destroy());
@@ -699,6 +805,7 @@ server.on('upgrade', async (req, socket, head) => {
   socket.on('close', () => sockets.delete(socket));
   let incoming = Buffer.alloc(0);
   function receive(chunk) {
+    if (chunk.length + incoming.length > 4096) return socket.destroy();
     incoming = Buffer.concat([incoming, chunk]);
     while (incoming.length >= 2) {
       const opcode = incoming[0] & 15;
@@ -758,5 +865,23 @@ if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(db, re
 if (process.env.AI_WORKER !== '0') setInterval(() => commentaryWorker().catch(console.error), 850).unref();
 if (demoEnabled && process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
-  console.log('Krikbuzz Live http://' + server.address().address + ':' + server.address().port);
+  console.log(JSON.stringify({ level: 'info', event: 'listening', port: server.address().port }));
 });
+
+let stopping = false;
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  const timeout = setTimeout(() => { server.closeAllConnections(); process.exit(1); }, 5000).unref();
+  for (const socket of sockets) socket.end(frame(Buffer.from([3, 233]), 8));
+  for (const response of activeStreams) response.end();
+  server.close(() => {
+    clearTimeout(timeout);
+    redisPublisher?.destroy();
+    redisSubscriber?.destroy();
+    db.close();
+    process.exit(0);
+  });
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

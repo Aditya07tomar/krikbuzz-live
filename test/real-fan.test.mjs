@@ -48,3 +48,57 @@ test('real chats are match scoped, moderated and rate limited', async t => {
   assert.equal(room.chat(id).length, 4);
   assert.deepEqual(room.chat('espn-777-888'), []);
 });
+
+test('marked no-ball boundaries retain their bat runs, stable identities, and legal-ball positions', async () => {
+  const { deliveryFromESPN } = await import('../real-fan.mjs');
+  const batter = { athlete: { id: 'b1', displayName: 'Batter' }, runs: 6, totalRuns: 18, faced: 8 };
+  const bowler = { athlete: { id: 'w1', displayName: 'Bowler' } };
+  const common = { sequence: 100103, innings: { number: 1, balls: 7, runs: 21 }, batsman: batter, bowler };
+  const illegal = deliveryFromESPN({ ...common, id: '11030', playType: { description: 'six' }, scoreValue: 7,
+    over: { number: 2, ball: 3, actual: 1.2, overs: 1.1, noBall: 1 } });
+  const legal = deliveryFromESPN({ ...common, sequence: 100104, id: '11040', playType: { description: 'six' }, scoreValue: 6,
+    innings: { ...common.innings, balls: 8, runs: 27 }, over: { number: 2, ball: 4, actual: 1.2, overs: 1.2, noBall: 0 } });
+  assert.equal(illegal.event, 'NB');
+  assert.equal(illegal.boundary, 6);
+  assert.equal(illegal.legal, false);
+  assert.equal(illegal.position, '1.1 nb');
+  assert.equal(illegal.key, '1-2-3-11030');
+  assert.match(illegal.commentary, /6 runs off the bat/);
+  assert.equal(legal.position, '1.2');
+  assert.equal(legal.legal, true);
+  assert.notEqual(illegal.key, legal.key);
+});
+
+test('one snapshot drives the score, replay strip and fallback batting card even when a page repeats a delivery', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)');
+  const match = { id, state: 'live', innings: 1, teams: [team], battingTeamId: team.id };
+  const source = (sequence, balls, batRuns, noBall = 0) => deliveryFromESPN({
+    id: String(sequence), sequence, playType: { description: batRuns ? 'four' : 'no run' },
+    scoreValue: batRuns + noBall, team: { abbreviation: 'IND' },
+    batsman: { athlete: { id: '1', name: 'Batter' }, totalRuns: balls > 1 ? 8 : 4, runs: batRuns, faced: sequence },
+    bowler: { athlete: { id: '2', name: 'Bowler' }, balls, overs: '0.' + balls, conceded: balls > 1 ? 9 : 5 },
+    innings: { number: 1, balls, runs: balls > 1 ? 9 : sequence === 1 ? 0 : 5, wickets: 0, ballLimit: 120 },
+    over: { number: 1, ball: sequence, noBall, runs: 9 }
+  });
+  const first = source(1, 1, 0);
+  first.batters[0].runs = 0;
+  const noBall = source(2, 1, 4, 1);
+  const third = source(3, 2, 4);
+  const crm = realFan(db, { fixture: async () => ({ match }) }, {
+    loadPage: async (_match, page) => ({ pages: 2, balls: page === 1 ? [first, noBall] : [noBall, third] })
+  });
+  await crm.availability(id);
+  const snap = crm.state(match);
+  assert.equal(snap.latest, 3);
+  assert.equal(snap.telemetry.seq, snap.scores.at(-1).seq);
+  assert.equal(snap.telemetry.seq, snap.recent.at(-1).seq);
+  assert.deepEqual(snap.balls.map(ball => ball.seq), [1, 2, 3]);
+  assert.equal(snap.telemetry.batters[0].faced, 2);
+  assert.equal(snap.telemetry.overRuns, 9);
+  const cards = crm.scorecards(match, [], []);
+  assert.deepEqual(cards.map(card => card.heading), ['Batting', 'Bowling']);
+  assert.deepEqual(cards[0].rows[0].stats.slice(0, 2), ['8', '2']);
+  assert.equal(cards[0].extras, '1');
+});

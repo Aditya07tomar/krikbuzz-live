@@ -3,17 +3,30 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.8.0"
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
     "test": "node --test test/*.test.mjs",
     "test:contract": "node test/contract.mjs",
     "test:hubs": "node test/hubs.mjs",
-    "test:roanuz": "node test/roanuz-contract.mjs"
+    "test:roanuz": "node test/roanuz-contract.mjs",
+    "lint": "eslint . --max-warnings=0",
+    "typecheck": "tsc --noEmit",
+    "test:auth": "node test/auth-contract.mjs",
+    "test:browser": "playwright test"
   },
   "optionalDependencies": {
-    "web-push": "3.6.7",
-    "redis": "5.8.2"
+    "redis": "5.8.2",
+    "web-push": "3.6.7"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "eslint": "^9.39.1",
+    "eslint-plugin-security": "^3.0.1",
+    "typescript": "^5.9.3"
   }
 }

@@ -4,11 +4,25 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      FRONTEND_URL: ${FRONTEND_URL:-}
+      OTP_SECRET: ${OTP_SECRET:-}
+      OTP_FROM: ${OTP_FROM:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      REDIS_URL: redis://redis:6379
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-}
+    depends_on:
+      redis:
+        condition: service_healthy
     volumes:
       - match-data:/data
-
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 volumes:
   match-data:
