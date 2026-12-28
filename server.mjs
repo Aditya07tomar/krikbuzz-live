@@ -23,6 +23,9 @@ const demoEnabled = process.env.ENABLE_DEMO === '1';
 const production = process.env.NODE_ENV === 'production';
 const legacyDemo = demoEnabled && !production;
 const frontend = process.env.FRONTEND_URL || process.env.RENDER_EXTERNAL_URL;
+const webOrigins = new Set([frontend, process.env.RENDER_EXTERNAL_URL].filter(Boolean));
+const allowedOrigin = (origin, host) => webOrigins.size ? webOrigins.has(origin) :
+  origin === (secureCookies ? 'https://' : 'http://') + host;
 function validateFields(input, action) {
   if (!validFields(action, input)) fail(400, 'Missing, invalid or unexpected request field.');
 }
@@ -41,6 +44,12 @@ if (production) {
   const settings = productionSettings.safeParse({ ...process.env, FRONTEND_URL: frontend });
   if (!settings.success) throw new Error('Invalid production settings: ' + settings.error.issues.map(issue => issue.path.join('.')).join(', '));
 }
+const websocketSources = [...webOrigins].flatMap(value => {
+  try {
+    const url = new URL(value);
+    return url.origin === value && url.protocol === 'https:' ? [' wss://' + url.host] : [];
+  } catch { return []; }
+}).join('');
 let redisPublisher, redisSubscriber;
 const cache = sharedCache(() => redisPublisher);
 const root = dirname(fileURLToPath(import.meta.url));
@@ -227,7 +236,8 @@ if (publicPushKey) setInterval(async () => {
   } catch (error) { console.error(error); }
 }, 9500).unref();
 
-const accounts = await createAuth(storage, { secret: process.env.OTP_SECRET || randomBytes(32), mail: verificationMailer(process.env), cache, secure: secureCookies, sameSite, cookieDomain, legacyDemo, screenPassword: production ? checkPasswordBreach : undefined });
+const mail = verificationMailer(process.env);
+const accounts = await createAuth(storage, { secret: process.env.OTP_SECRET || randomBytes(32), mail, cache, secure: secureCookies, sameSite, cookieDomain, legacyDemo, screenPassword: production ? checkPasswordBreach : undefined });
 if (process.argv.includes('--migrate-only')) {
   if (postgres) await postgres.close();
   db.close();
@@ -395,7 +405,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('referrer-policy', 'strict-origin-when-cross-origin');
   res.setHeader('x-frame-options', 'DENY');
   res.setHeader('permissions-policy', 'camera=(), microphone=(self), geolocation=()');
-  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://a.espncdn.com https://images.icc-cricket.com https://www.rajasthanroyals.com https://media-cdn.cortextech.io https://www.sundaytimes.lk; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://a.espncdn.com https://images.icc-cricket.com https://www.rajasthanroyals.com https://media-cdn.cortextech.io https://www.sundaytimes.lk; font-src 'self'; connect-src 'self'" + websocketSources + "; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
   if (secureCookies) res.setHeader('strict-transport-security', 'max-age=31536000');
 
   let url;
@@ -412,10 +422,9 @@ const server = http.createServer(async (req, res) => {
       try { sentFrom = new URL(req.headers.referer).origin; }
       catch { fail(403, 'Origin not allowed.'); }
     }
-    const expectedOrigin = frontend || (secureCookies ? 'https://' : 'http://') + req.headers.host;
-    if (isWrite && (sentFrom ? sentFrom !== expectedOrigin : req.headers['sec-fetch-site'] === 'cross-site')) fail(403, 'Origin not allowed.');
-    if (frontend && origin === frontend) {
-      res.setHeader('access-control-allow-origin', frontend);
+    if (isWrite && (sentFrom ? !allowedOrigin(sentFrom, req.headers.host) : req.headers['sec-fetch-site'] === 'cross-site')) fail(403, 'Origin not allowed.');
+    if (origin && webOrigins.has(origin)) {
+      res.setHeader('access-control-allow-origin', origin);
       res.setHeader('access-control-allow-credentials', 'true');
       res.setHeader('vary', 'Origin');
       if (req.method === 'OPTIONS') {
@@ -833,8 +842,7 @@ server.on('upgrade', async (req, socket, head) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); }
   catch { return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); }
-  const expectedOrigin = frontend || (secureCookies ? 'https://' : 'http://') + req.headers.host;
-  if (req.headers.origin && req.headers.origin !== expectedOrigin) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  if (req.headers.origin && !allowedOrigin(req.headers.origin, req.headers.host)) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   const key = req.headers['sec-websocket-key'];
   let since;
   try { since = cursor(url.searchParams.get('since')); }
@@ -918,8 +926,23 @@ setInterval(() => {
 if (process.env.AI_WORKER !== '0') setInterval(() => updateRealActivities(storage, real).catch(console.error), 25000).unref();
 if (process.env.AI_WORKER !== '0') setInterval(() => commentaryWorker().catch(console.error), 850).unref();
 if (demoEnabled && process.env.SIMULATOR !== '0') setInterval(() => { try { tick(); } catch (error) { console.error(error); } }, 2500).unref();
+async function verifyProductionAsk(commit) {
+  if (!commit || !aiEnabled) return;
+  const count = await cache.limit('ask-deployment-check', commit, 86400);
+  if (count > 1) return;
+  const board = await real.board();
+  const match = [...board.results, ...board.live].find(fixture => fixture.teams.some(team => team.score));
+  const result = match ? await fan.ask(match, 'What is the score?', 'deployment-check') : null;
+  console.log(JSON.stringify({ level: 'info', event: 'production_ask_check', commit, engine: result?.engine ?? 'unavailable' }));
+}
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
   console.log(JSON.stringify({ level: 'info', event: 'listening', port: server.address().port }));
+  if (production) {
+    console.log(JSON.stringify({ level: 'info', event: 'production_integrations', otpEmail: mail?.transport === 'email', wicketPush: Boolean(publicPushKey), geminiConfigured: aiEnabled }));
+    void verifyProductionAsk(process.env.RENDER_GIT_COMMIT).catch(() => {
+      console.warn(JSON.stringify({ level: 'warn', event: 'production_ask_check', engine: 'unavailable' }));
+    });
+  }
 });
 
 let stopping = false;

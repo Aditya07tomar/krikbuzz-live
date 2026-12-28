@@ -1,5 +1,6 @@
 const key = process.env.GEMINI_API_KEY;
-const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite';
+const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const fastThinking = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'].includes(model) ? { thinkingLevel: 'minimal' } : undefined;
 export const aiEnabled = Boolean(key);
 async function gemini(instruction, input) {
   const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
@@ -9,11 +10,13 @@ async function gemini(instruction, input) {
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: instruction }] },
       contents: [{ parts: [{ text: JSON.stringify(input) }] }],
-      generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
+      generationConfig: { responseMimeType: 'application/json', temperature: 0.1, thinkingConfig: fastThinking }
     })
   });
-  if (!response.ok) throw new Error('Gemini returned HTTP ' + response.status);
-  return JSON.parse(response && (await response.json()).candidates[0].content.parts.map(part => part.text).join(''));
+  if (!response.ok) throw Object.assign(new Error('Gemini returned HTTP ' + response.status), { providerStatus: response.status });
+  const result = await response.json();
+  const parts = result.candidates?.[0]?.content?.parts ?? [];
+  return JSON.parse(parts.filter(part => !part.thought).map(part => part.text ?? '').join(''));
 }
 
 export function lines(ball) {

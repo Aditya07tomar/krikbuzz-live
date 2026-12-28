@@ -117,20 +117,28 @@ test('match analysis selects recorded facts and keeps common intents working whe
     venue: 'Test Ground', toss: 'India chose to bat' };
   const first = { ...delivery(1,1,1), total: 4, battingRuns: 4, rate: 24, ballsLeft: 119, boundary: 4 };
   let received;
+  let modelAvailable = false;
   const room = realFan(db, { fixture: async () => ({ match }) }, {
     loadPage: async () => ({ pages: 1, balls: [first] }), modelEnabled: true,
     selectFacts: async (_question, context, facts) => {
       received = { context, facts };
+      if (modelAvailable) return ['top'];
       throw new Error('Model timeout');
     }
   });
   await room.availability(id);
-  assert.match((await room.ask(match, 'Who is the top scorer?', 'client', 1)).answer, /Batter, 4 runs/);
+  const fallback = await room.ask(match, 'Who is the top scorer?', 'client', 1);
+  assert.equal(fallback.engine, 'local');
+  assert.match(fallback.answer, /Batter, 4 runs/);
   assert.match((await room.ask(match, 'What was the projected score?', 'client', 1)).answer, /480 runs/);
   assert.match((await room.ask(match, 'What are the win factors?', 'client', 1)).answer, /10 wickets in hand/);
   assert.deepEqual(received.context.teams, ['India']);
   assert.equal(received.context.recent.length, 1);
   assert.match(received.facts.score, /IND 4\/0/);
+  modelAvailable = true;
+  const selected = await room.ask(match, 'Who is the top scorer?', 'client', 1);
+  assert.equal(selected.engine, 'gemini');
+  assert.equal(selected.answer, fallback.answer);
   await assert.rejects(room.ask(match, ' ', 'client', 1), { status: 400 });
   await assert.rejects(room.ask(match, 'a'.repeat(251), 'client', 1), { status: 400 });
 });

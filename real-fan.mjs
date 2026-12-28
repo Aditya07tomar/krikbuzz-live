@@ -447,10 +447,10 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
     return item;
   }
   let lastAskWarning = -Infinity;
-  function askWarning(reason) {
+  function askWarning(reason, providerStatus) {
     if (Date.now() - lastAskWarning < 60000) return;
     lastAskWarning = Date.now();
-    console.warn(JSON.stringify({ level: 'warn', event: 'ask_stats_fallback', reason }));
+    console.warn(JSON.stringify({ level: 'warn', event: 'ask_stats_fallback', reason, providerStatus }));
   }
   function askThrottle(until) {
     throw Object.assign(new Error('Too many questions. Try again shortly.'), {
@@ -485,7 +485,7 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
     const snapshot = await matchSnapshot(match.id);
     const ball = snapshot.telemetry;
     const refusal = 'I don’t have enough recorded match data to answer that. Try the current score, top scorer, or last wicket.';
-    if (unsupportedQuestion(question)) return { answer: refusal, seq: snapshot.latest };
+    if (unsupportedQuestion(question)) return { answer: refusal, seq: snapshot.latest, engine: 'local' };
     const safeText = value => String(value ?? '').replace(/[<>\p{Cc}]/gu, '').trim().slice(0, 140);
     const rows = (await prepare('SELECT data FROM fan_balls WHERE match=? AND seq<=? ORDER BY seq DESC')
       .all(match.id, snapshot.latest)).map(row => JSON.parse(row.data));
@@ -555,11 +555,12 @@ export function realFan(database, real, { loadPage = providerPage, onWicket, sel
           partnership: snapshot.partnership, lastWicket: facts.lastWicket, batting, bowling,
           recent: threeOvers.map(row => ({ over: row.over, position: safeText(row.position), event: safeText(row.event), runs: row.runs }))
         }, facts);
-      } catch { askWarning('model_unavailable'); }
+      } catch (error) { askWarning('model_unavailable', error?.providerStatus); }
     } else if (!modelEnabled) askWarning('gemini_not_configured');
     const relevant = choice === 'unknown' ? selection : [...selection.filter(id => local.includes(id)), ...local];
-    const answer = [...new Set(relevant)].filter(id => Object.hasOwn(facts,id)).slice(0, 3).map(id => facts[id]).join('\n');
-    return { answer: answer || refusal, seq: snapshot.latest };
+    const selected = [...new Set(relevant)].filter(id => Object.hasOwn(facts,id)).slice(0, 3);
+    const answer = selected.map(id => facts[id]).join('\n');
+    return { answer: answer || refusal, seq: snapshot.latest, engine: selected.some(id => selection.includes(id)) ? 'gemini' : 'local' };
   }
   return { ready, availability, watch, state, matchSnapshot, replaySnapshot, scorecards, predict, say, react, ask, recorded, leaderboard, chat };
 }

@@ -12,7 +12,7 @@ export function eventFeed(path) {
   return new EventSource(apiURL(path), { withCredentials: true });
 }
 
-export const useWebsocket = Boolean(websocketOrigin || apiOrigin);
+export const useWebsocket = Boolean(websocketOrigin || apiOrigin || location.protocol === 'https:');
 
 export function websocketURL(path, origin = websocketOrigin || apiOrigin || location.origin) {
   const url = new URL(path, origin);
