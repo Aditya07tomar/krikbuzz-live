@@ -381,7 +381,14 @@ function clientIP(req) {
   const relay = req.headers['x-krikbuzz-proxy'];
   const match = typeof relay === 'string' && proxySecret && timingSafeEqual(
     createHash('sha256').update(relay).digest(), createHash('sha256').update(proxySecret).digest());
-  return (process.env.TRUSTED_PROXY_IP === peer || match) && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : peer;
+  if ((process.env.TRUSTED_PROXY_IP === peer || match) && typeof forwarded === 'string' && isIP(forwarded)) return forwarded;
+  // Render appends the connecting client at the end of this chain.
+  if (production && process.env.RENDER_SERVICE_ID) {
+    const chain = req.headers['x-forwarded-for'];
+    const client = typeof chain === 'string' ? chain.slice(chain.lastIndexOf(',') + 1).trim() : '';
+    if (isIP(client)) return client;
+  }
+  return peer;
 }
 async function rateByIp(req, attempts, limit, span) {
   const ip = clientIP(req);
